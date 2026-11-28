@@ -53,6 +53,7 @@ Implementación real del modelo lógico de LowTide ([`cirdan_esquema.dbml`](cird
 | `migraciones/038_inteligencia_amenazas.sql` | RC-127 (#69). Crea el rol independiente `cirdan_intel` y le da acceso al catálogo `cves` para cargar EPSS y CISA KEV, sin acceso a los datos de las empresas ni permiso para modificar CVSS. La contraseña y el servicio se configuran aparte, según `docs/despliegue.md` |
 | `migraciones/039_rol_retencion.sql` | RC-257 (#139). Crea `cirdan_retention` (sin superusuario ni BYPASSRLS) con SELECT y DELETE solo en las tablas que purga la retención de 12 meses y SELECT e INSERT en `audit_log`, y `retention_orgs()` (SECURITY DEFINER, solo ids de empresa, EXECUTE solo para ese rol). No agrega políticas: el job (`cirdan/retencion.py`) trabaja empresa por empresa con `app.current_org` y le basta `tenant_isolation`. Los triggers de la 001 ya le dejan borrar scores de más de 12 meses. No toca `audit_log`, `domain_authorizations` ni `dns_txt_verifications` (#140). La contraseña va en `CIRDAN_RETENTION_PASSWORD`. Se puede correr otra vez sin error |
 | `migraciones/040_fin_de_servicio.sql` | RC-258 (#140). Suma `organizations.service_ended_at` y `users.cancelled_at`. Reemplaza `block_mutation()` para que `cirdan_retention` también borre los scores y sus aportes de una empresa con `service_ended_at` (antes solo los de más de 12 meses); `audit_log`, `domain_authorizations` y `dns_txt_verifications` siguen inmutables. Da a `cirdan_retention`, siempre con RLS, SELECT de `organizations`, `domains`, `users` y `domain_authorizations`, y UPDATE solo de `status` y `service_ended_at` de la empresa, `status` de sus dominios, `is_active`, `full_name` y `email` de sus cuentas y `revoked_at` de sus llaves. Va antes de reconstruir la API: sin ella `cirdan.fin_servicio` y la anonimización del job de retención fallan. Se puede correr otra vez sin error |
+| `migraciones/041_textos_flujos_github_actions.sql` | RC-223 (#106). Textos (borrador sin firmar: `reviewed_by` NULL hasta que Ernesto los revise) y mapeo a marcos de `gha_untrusted_code` (T1195.001, ISO A.8.28, CIS 16.1) y `gha_unpinned_action` (T1195.001, ISO A.5.21, CIS 16.4), los flujos de GitHub Actions inseguros que lee el recolector de GitHub (`cirdan/recolectores/flujos_github.py`). Va antes de la semilla 028 |
 | `semillas/001_datos_demo.sql` | Datos canónicos con UUID fijos (recarga idéntica). También trae los catálogos: planes, fuentes y el juego de reglas v1 |
 | `semillas/002_dominio_prueba.sql` | Dominio de prueba olmardo.com (Grupo Olmardo, plan Business) con su TXT verificado el 13 oct 2026 y su carta firmada el 19 oct 2026, con vigencia del 19 oct 2026 al 19 oct 2027 (#9b), y la fuente `ejemplo` deshabilitada para las pruebas del orquestador. Guarda el sha256 del PDF firmado, que no va en el repo. Lo revisa `pruebas/test_dominio_prueba.py` |
 | `semillas/003_titulos_espanol.sql` | Títulos en español de los hallazgos demo, como piden los contratos #13 y #21 (RC-17) |
@@ -79,6 +80,7 @@ Implementación real del modelo lógico de LowTide ([`cirdan_esquema.dbml`](cird
 | `semillas/025_reglas_higiene_certificados.sql` | Reglas 38 a 40 del juego v1, `cert_internal_name` y `cert_broad_wildcard` (infrastructure, low, peso 1.000 y tope 8.00) y `cert_new_issuer` (infrastructure, medium, peso 1.000 y tope 10.00), y las mismas en cada otro juego que ya existe, también los de una organización (#14, RC-218, desviación 15). Necesita la migración 025 y va antes de reconstruir la API |
 | `semillas/026_identidad.sql` | Fuente `identity` (osint, encendida, `keep_raw_payload` en false porque su resumen trae correos) con 1710 consultas al día, 10 corridas de 171 (#20, RC-56). Sus reglas `personal_email_exposed` y `email_pattern_exposed` ya están en v1 desde la semilla 004. Necesita la migración 028 y va antes de reconstruir la API. Se puede correr otra vez sin error |
 | `semillas/027_alcance_cartas.sql` | Alcance de las cartas de las semillas 001, 002 y 015 con la misma regla que la migración 029 (plantilla 1, actividades 1 a 11). Solo toca cartas sin alcance, así que en una base con la 029 no cambia nada (RC-59) |
+| `semillas/028_reglas_flujos_github_actions.sql` | Reglas 41 y 42 del juego v1, `gha_untrusted_code` (configuration, high, peso 1.000 y tope 25.00) y `gha_unpinned_action` (configuration, low, peso 1.000 y tope 8.00), y las mismas en cada otro juego que ya existe (RC-223, #106). Necesita la migración 041 |
 | `consultas/portal.sql` | (a) dashboard y KPIs, (b) hallazgos más críticos, (c) score por categoría, (d) explicación del hallazgo de brechas |
 | `consultas/prueba_rls.sql` | Aislamiento entre clientes, falla cerrada, autorización forzada, bitácora inmutable, que `login_lookup()` no lee una vista temporal y que las funciones del límite diario y `domains_fqdn_otra_organizacion()` (029) tienen `search_path` fijo y no son de PUBLIC |
 | `consultas/conteo_tablas.sql` | Las 25 tablas con filas y RLS, más el resumen de objetos |
@@ -155,6 +157,7 @@ docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/mi
 docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/migraciones/038_inteligencia_amenazas.sql
 docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/migraciones/039_rol_retencion.sql
 docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/migraciones/040_fin_de_servicio.sql
+docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/migraciones/041_textos_flujos_github_actions.sql
 docker exec -i cirdan-pg16 psql -U postgres -d cirdan -c "ALTER ROLE cirdan_app PASSWORD '<CIRDAN_APP_PASSWORD>';"
 docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/semillas/001_datos_demo.sql
 docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/semillas/002_dominio_prueba.sql
@@ -183,6 +186,7 @@ docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/se
 docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/semillas/025_reglas_higiene_certificados.sql
 docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/semillas/026_identidad.sql
 docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/semillas/027_alcance_cartas.sql
+docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/semillas/028_reglas_flujos_github_actions.sql
 docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/consultas/portal.sql
 docker exec -i cirdan-pg16 sh -c 'psql -U postgres -d cirdan -v ON_ERROR_STOP=1 2>&1' < db/consultas/prueba_rls.sql
 docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/consultas/conteo_tablas.sql
@@ -532,6 +536,16 @@ docker exec cirdan-pg16 psql -U postgres -d cirdan -tAc "SELECT relrowsecurity A
 ```
 
 Da `t`.
+
+Para los flujos de GitHub Actions inseguros (RC-223, #106) van la migración 041 y la semilla 028, en ese orden, las dos antes de reconstruir la API: el recolector de GitHub nuevo emite `gha_untrusted_code` y `gha_unpinned_action`, y el orquestador rechaza un código que no está en el juego activo. No cambian ningún score, porque ningún hallazgo guardado usa esos códigos.
+
+```bash
+docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/migraciones/041_textos_flujos_github_actions.sql
+docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/semillas/028_reglas_flujos_github_actions.sql
+docker exec cirdan-pg16 psql -U postgres -d cirdan -tAc "SELECT count(*) FROM scoring_rule_sets s WHERE (SELECT count(*) FROM scoring_rules r WHERE r.rule_set_id = s.id AND r.code IN ('gha_untrusted_code', 'gha_unpinned_action')) <> 2"
+```
+
+Da `0`: ningún juego sin las 2 reglas.
 
 ## Respaldar y restaurar
 

@@ -30,6 +30,13 @@
       "comment": "Reglas de LowTide: known_vulnerability"
     },
     {
+      "techniqueID": "T1195.001",
+      "score": 2,
+      "enabled": true,
+      "showSubtechniques": true,
+      "comment": "Reglas de LowTide: gha_unpinned_action, gha_untrusted_code"
+    },
+    {
       "techniqueID": "T1530",
       "score": 1,
       "enabled": true,

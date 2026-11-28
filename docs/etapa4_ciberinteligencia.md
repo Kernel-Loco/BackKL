@@ -43,7 +43,7 @@ Por las 4 categorías de la tarea "IOCs y mecanismos de defensa": LowTide da ind
 
 Cada regla de LowTide tiene su mapeo a ATT&CK Enterprise v19, ISO/IEC 27001:2022 y CIS Controls v8.1 en `scoring_rule_framework_mappings` (migraciones 011 y 012, #68, RC-131). La API lo da en `frameworks.mitre_attack` de cada hallazgo. Una regla lleva técnica solo cuando la descripción de la técnica nombra lo que la regla detecta como algo que un adversario busca, adquiere o usa. Si no, va sin técnica y con la razón.
 
-De las 40 reglas, 30 tienen técnica, en 15 técnicas distintas. 10 de las 15 son de **Reconocimiento** (TA0043) y **Desarrollo de recursos** (TA0042), lo que un adversario hace antes del acceso inicial. Las demás son de acceso inicial (T1133 y T1190), de credenciales (T1552.001), de recolección (T1530) y de suplantación de correo (T1684.002):
+De las 42 reglas, 32 tienen técnica, en 16 técnicas distintas. 10 de las 16 son de **Reconocimiento** (TA0043) y **Desarrollo de recursos** (TA0042), lo que un adversario hace antes del acceso inicial. Las demás son de acceso inicial (T1133, T1190 y T1195.001, esta de los flujos de GitHub Actions de #106), de credenciales (T1552.001), de recolección (T1530) y de suplantación de correo (T1684.002):
 
 | Técnica | Nombre | Reglas de LowTide |
 |---|---|---|
@@ -60,6 +60,7 @@ De las 40 reglas, 30 tienen técnica, en 15 técnicas distintas. 10 de las 15 so
 | T1684.002 | Suplantación de correo | `dmarc_missing`, `dmarc_policy_none`, `spf_allow_all`, `spf_missing` |
 | T1133 | Servicios remotos externos | `exposed_container_api`, `exposed_rdp`, `exposed_remote_admin` |
 | T1190 | Explotar una aplicación expuesta a internet | `known_vulnerability` |
+| T1195.001 | Compromiso de la cadena de suministro: dependencias y herramientas de desarrollo de software | `gha_unpinned_action`, `gha_untrusted_code` |
 | T1530 | Datos en almacenamiento en la nube | `public_bucket` |
 | T1552.001 | Credenciales en archivos | `secret_in_container_image` |
 
