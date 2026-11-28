@@ -2,6 +2,8 @@
 
 | Documento | Qué es | Tarjeta |
 |---|---|---|
+| [`instalacion.md`](instalacion.md) | **Instalar LowTide desde cero**, backend y portal con los datos de demo, para alguien ajeno al equipo, y cómo publicarlo con el compose o con Terraform | #53 |
+| [`openapi.json`](openapi.json) | OpenAPI de la API con ejemplos de cada cuerpo y de las respuestas de `api_v1/`. Se genera con `python -m cirdan.api.openapi --escribir` y `pruebas/test_openapi.py` revisa que esté al día | #53 |
 | [`contrato_plugin.md`](contrato_plugin.md) | Contrato de plugin de los recolectores: esquema, interfaz, filtro de alcance, reintentos y respuestas grabadas | #13 |
 | [`criterio_criticidad.md`](criterio_criticidad.md) | Criterio de criticidad: bandas, regla de piso y alerta | #29 |
 | [`codigos_reglas.md`](codigos_reglas.md) | Lista de códigos del catálogo de reglas: las 42 reglas del juego v1 con categoría, severidad, tope y recolector, y cómo agregar un código | #30 |

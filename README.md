@@ -4,6 +4,13 @@ Backend de LowTide (nombre clave Cirdan, que sigue en el paquete, la base y los 
 
 LowTide es el nombre del producto desde el 13 oct 2026 y Cirdan es el nombre clave del código. El paquete `cirdan/`, la base `cirdan` y su rol `cirdan_app`, los contenedores `cirdan-*`, la variable `CIRDAN_APP_PASSWORD`, el registro TXT `cirdan-verification=<token>` y el prefijo `CIRDAN_FAKE_` siguen así a propósito (RC-209): renombrarlos pedía una migración del rol y de la base que ya tienen datos reales y que los clientes volvieran a publicar su TXT, a días del congelado del 25 nov.
 
+## Documentación
+
+- **[Instalar LowTide desde cero](docs/instalacion.md)**: base, API y portal con los datos de demo, y cómo publicarlo con el compose del despliegue ([`docs/despliegue.md`](docs/despliegue.md)) o con Terraform ([`docs/terraform.md`](docs/terraform.md)).
+- **[Manual de usuario](https://github.com/Kernel-Loco/FrontKL/blob/dev/docs/manual/README.md)** del portal, por tareas y con capturas (en FrontKL).
+- **API:** [`docs/openapi.json`](docs/openapi.json), con ejemplos de cada cuerpo y de las respuestas principales, y el [contrato](docs/contrato_api_v1.md). En tu PC también en http://127.0.0.1:8000/docs con `API_DOCS=true`; en el despliegue siempre está apagada (RC-303). Después de cambiar una ruta o un modelo, `python -m cirdan.api.openapi --escribir` lo regenera y `pruebas/test_openapi.py` falla si no se hizo.
+- El resto de los documentos, con su tarjeta, en [`docs/README.md`](docs/README.md).
+
 ## Carpetas
 
 | Carpeta | Qué tiene |

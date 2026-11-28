@@ -27,6 +27,7 @@ from cirdan.api.firmas import MAX_SUBIDA_BODY, router as signatures_router
 from cirdan.api.fuentes import router as sources_router
 from cirdan.api.integraciones import router as integrations_router
 from cirdan.api.llaves import router as api_keys_router
+from cirdan.api.openapi import instalar as instalar_openapi
 from cirdan.api.operador import router as operator_router
 from cirdan.api.plataforma import router as platform_router
 from cirdan.api.usuarios import router as users_router
@@ -65,9 +66,11 @@ app = FastAPI(
     openapi_url='/openapi.json' if API_DOCS else None,
     title='LowTide API',
     version=VERSION,   # la misma del User-Agent (cirdan/version.py)
-    description='Inicio de sesión con MFA y endpoints de solo lectura sobre la base cirdan (PostgreSQL 16). '
-                'La empresa sale de la sesión y el aislamiento lo aplica Row-Level Security en la base. '
-                'Con DEMO_EXPLORER=true, vista visual de la base en /demo, también con sesión.',
+    description='API de LowTide: inicio de sesión con MFA, alta de dominios con su carta y su TXT, escaneos, '
+                'hallazgos, score, plan de acción, reportes, inventario y administración de la empresa. La empresa '
+                'sale de la sesión (cookie lt_session) o de la llave de API (Authorization: Bearer) y el aislamiento '
+                'lo aplica Row-Level Security en la base. Errores con {"detail": "texto en español"}. El contrato '
+                'completo está en docs/contrato_api_v1.md de BackKL.',
 )
 
 # Tope al cuerpo de las peticiones (RC-298). uvicorn no trae tope y FastAPI junta el cuerpo entero antes de revisar
@@ -330,6 +333,9 @@ app.include_router(users_router)
 # rutas no existen (404). Nunca true en producción.
 if config('DEMO_EXPLORER', 'false').lower() == 'true':
     app.include_router(explorer_router)
+
+# Los ejemplos de cada cuerpo, y de las respuestas si docs/ está junto al código, en /openapi.json y /docs (#53).
+instalar_openapi(app)
 
 
 def query(session, sql, params=()):
