@@ -84,22 +84,29 @@ class ApiV1(unittest.TestCase):
         # el reloj de la API ya va en el día siguiente: una carta que empieza ese día salía 'expired'. Dos renovaciones
         # empiezan mañana en México y vencen después que su carta de la semilla. La de old-example.net (41...05,
         # vencida) es la que se muestra y sale 'missing' en /api/v1/domains y 'Not authorized' en GET /domains. La de
-        # acme-demo.mx (41...01, vigente) no le quita la vigencia en ninguna de las dos. La tabla es inmutable: las filas
-        # se borran al final sin triggers, solo en esa transacción.
+        # acme-demo.mx (41...01, vigente) no le quita la vigencia en ninguna de las dos. Desde la 037 (RC-272) la base
+        # rechaza esa renovación mientras la 41...01 siga vigente y una carta nueva revoca las anteriores, pero las filas
+        # de antes de la 037 siguen ahí: las dos se insertan sin triggers, solo en esa transacción, así no revocan las
+        # de la semilla. La tabla es inmutable: las filas se borran al final igual.
         cartas = (('41000000-0000-4000-8000-0000000000f1', '41000000-0000-4000-8000-000000000005', 60),
                   ('41000000-0000-4000-8000-0000000000f2', '41000000-0000-4000-8000-000000000001', 400))
         hoy = "(now() AT TIME ZONE 'America/Mexico_City')::date"
-        sql = ("BEGIN; SELECT %s, (now() AT TIME ZONE 'UTC')::date, valid_from, valid_until, "
+        sql = ("BEGIN; SET LOCAL session_replication_role = replica; "
+               "SELECT %s, (now() AT TIME ZONE 'UTC')::date, valid_from, valid_until, "
                '%s BETWEEN valid_from AND valid_until AND revoked_at IS NULL FROM domain_authorizations '
                "WHERE id = '41000000-0000-4000-8000-000000000001';" % (hoy, hoy))
         for nueva, base, dias in cartas:
             sql += ('INSERT INTO domain_authorizations (id, organization_id, domain_id, signer_name, signer_title, '
                     'signer_email, signed_document_key, signed_document_sha256, valid_from, valid_until, accepted_by, '
-                    'template_version, activities) '
+                    'template_version, activities, created_at) '
                     "SELECT '%s', organization_id, domain_id, signer_name, signer_title, signer_email, "
                     "signed_document_key || '.rc313', signed_document_sha256, %s + 1, %s + %d, accepted_by, "
-                    "template_version, activities "
-                    "FROM domain_authorizations WHERE id = '%s';" % (nueva, hoy, hoy, dias, base))
+                    "template_version, activities, "
+                    # La más nueva del dominio aunque el reloj de la base vaya atrás (test_1c, libfaketime): desde la
+                    # 037 la API toma la vigente y, si no hay, la de created_at más reciente.
+                    "(SELECT max(y.created_at) FROM domain_authorizations y WHERE y.domain_id = x.domain_id) "
+                    "+ interval '1 second' "
+                    "FROM domain_authorizations x WHERE x.id = '%s';" % (nueva, hoy, hoy, dias, base))
         ok, salida, err = psql(sql + 'COMMIT;', user='postgres')
         self.assertTrue(ok, err)
         self.addCleanup(self.psql_o_falla, 'BEGIN; SET LOCAL session_replication_role = replica; '
@@ -139,7 +146,9 @@ class ApiV1(unittest.TestCase):
         # siga vigente la 41...01 de la semilla (vence 2026-12-31). acme-demo.mx suma una vigente propia que vence
         # después que la de la semilla, una vencida y una revocada que vence después que la vigente, así la vigente gana
         # aunque no sea la de valid_until más lejano. partner-example.com, sin carta en la semilla, suma solo una
-        # revocada. old-example.net sigue con su carta vencida de la semilla.
+        # revocada. old-example.net sigue con su carta vencida de la semilla. Desde la 037 (RC-272) cada carta sin
+        # revocar revoca las anteriores del dominio, así que la vencida revocaría a la vigente y las cuatro a las de la
+        # semilla: se insertan sin triggers, como filas de antes de la 037, y se borran al final igual.
         hoy = "(now() AT TIME ZONE 'America/Mexico_City')::date"
         acme_dom, partner_dom = '40000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000004'
         cartas = (('41000000-0000-4000-8000-0000000000f6', acme_dom, 'vigente.rc274@acme-demo.mx',
@@ -150,7 +159,7 @@ class ApiV1(unittest.TestCase):
                    '%s - 10' % hoy, '%s + 800' % hoy, 'now()'),
                   ('41000000-0000-4000-8000-0000000000f5', partner_dom, 'revocada.rc274@partner-example.com',
                    '%s - 10' % hoy, '%s + 100' % hoy, 'now()'))
-        sql = 'BEGIN;'
+        sql = 'BEGIN; SET LOCAL session_replication_role = replica;'
         for nueva, dominio, correo, desde, hasta, revocada in cartas:
             sql += ('INSERT INTO domain_authorizations (id, organization_id, domain_id, signer_name, signer_title, '
                     'signer_email, signed_document_key, signed_document_sha256, valid_from, valid_until, revoked_at, '
@@ -301,7 +310,11 @@ class ApiV1(unittest.TestCase):
             COMMIT;""", user='postgres')
         self.assertTrue(ok, err)
         try:
-            lista = {i['id']: i for i in self.get(self.acme, '/api/v1/domains/acme-demo.mx/findings')['items']}
+            orden = self.get(self.acme, '/api/v1/domains/acme-demo.mx/findings')['items']
+            ids = [i['id'] for i in orden]
+            self.assertLess(ids.index(completo), ids.index(fuera))
+            self.assertLess(ids.index(fuera), ids.index(stub))
+            lista = {i['id']: i for i in orden}
             campos = ('cve_id', 'cvss', 'epss', 'in_kev')
             self.assertEqual(tuple(lista[completo][c] for c in campos), (cve_completo, 9.8, 0.00043, True))
             self.assertEqual(tuple(lista[stub][c] for c in campos), (cve_stub, 7.5, None, None))
@@ -1036,6 +1049,10 @@ class ApiV1(unittest.TestCase):
                  '/api/v1/domains/acme-demo.mx/findings/export?formato=csv',
                  '/api/v1/findings/%s/explanation' % hallazgo, '/domains/acme-demo.mx/findings', comparar,
                  exportar_comparacion % 'json', exportar_comparacion % 'csv')
+        # RC-263: el plan por activo dice qué reglas tiene cada activo, así que también es de analista y admin.
+        por_activo = '/api/v1/domains/acme-demo.mx/action-plan?agrupar=activo'
+        rutas += (por_activo, '/api/v1/domains/acme-demo.mx/action-plan/export?formato=json&agrupar=activo',
+                  '/api/v1/domains/acme-demo.mx/action-plan/export?formato=csv&agrupar=activo')
         acme = '20000000-0000-4000-8000-000000000001'
         descargas = ("SELECT count(*) FROM audit_log WHERE organization_id = '%s' AND action = 'report.downloaded';"
                      % acme)
@@ -1068,7 +1085,7 @@ class ApiV1(unittest.TestCase):
             self.assertEqual(code, 201, body)
             llave = {'Authorization': 'Bearer ' + body['key']}
             mala = {'Authorization': 'Bearer ' + body['key'] + 'x'}
-            for url in (rutas[0], rutas[3], comparar):
+            for url in (rutas[0], rutas[3], comparar, por_activo):
                 self.assertEqual(sesion.Client().get(url, headers=llave)[0], 200, url)
                 self.assertEqual(gerente.get(url, headers=llave)[0], 200, url)
                 self.assertEqual(gerente.get(url, headers=mala)[0], 401, url)
@@ -1080,7 +1097,8 @@ class ApiV1(unittest.TestCase):
         dominio = next(d for d in self.get(gerente, '/api/v1/domains')['items'] if d['fqdn'] == 'acme-demo.mx')
         self.assertEqual(set(dominio['open_findings']), {'critical', 'high', 'medium', 'low'})
         for url in ('/api/v1/domains/acme-demo.mx/score', '/api/v1/domains/acme-demo.mx/score/history',
-                    '/api/v1/domains/acme-demo.mx/action-plan', '/api/v1/domains/acme-demo.mx/report'):
+                    '/api/v1/domains/acme-demo.mx/action-plan',
+                    '/api/v1/domains/acme-demo.mx/action-plan?agrupar=regla', '/api/v1/domains/acme-demo.mx/report'):
             self.assertEqual(gerente.get(url)[0], 200, url)
 
     def test_8_plan_y_simulacion_no_modifican_hallazgos_ni_score(self):
@@ -1120,6 +1138,25 @@ class ApiV1(unittest.TestCase):
                 self.assertEqual([(a['id'], a['score_after'], a['score_reduction']) for a in action_plan['actions']],
                                  [('breach_exposure', 16, 44), ('dmarc_missing', 60, 0), ('cert_expired', 60, 0),
                                   ('outdated_software', 60, 0)])
+                # RC-263: por regla el orden sigue igual y solo se suma la acumulada, que al final deja el score de
+                # resolver todo. Por activo cada acción junta los hallazgos abiertos de un activo.
+                antes = action_plan['score_before']
+                for n, accion in enumerate(action_plan['actions'], 1):
+                    arriba = [x['id'] for x in action_plan['actions'][:n]]
+                    code, simulado = self.acme.post('/api/v1/domains/%s/action-plan/simulate' % fqdn,
+                                                    {'action_ids': arriba})
+                    self.assertEqual(code, 200, simulado)
+                    self.assertEqual((accion['score_after_acumulado'], accion['score_reduction_acumulado']),
+                                     (simulado['score_after'], antes - simulado['score_after']), arriba)
+                    antes = simulado['score_after']
+                por_activo = self.get(self.acme, '/api/v1/domains/%s/action-plan?agrupar=activo' % fqdn)
+                self.assertEqual(por_activo['grouping'], 'activo')
+                self.assertEqual(sorted(f for a in por_activo['actions'] for f in a['finding_ids']),
+                                 sorted(f for a in action_plan['actions'] for f in a['finding_ids']))
+                self.assertEqual(por_activo['actions'][-1]['score_after_acumulado'],
+                                 action_plan['actions'][-1]['score_after_acumulado'])
+                code, error = self.acme.get('/api/v1/domains/%s/action-plan?agrupar=host' % fqdn)
+                self.assertEqual(code, 422, error)
             else:
                 self.assertEqual(action_plan['actions'], [], fqdn)
             for formato, tipo in (('csv', 'text/csv'), ('json', 'application/json')):
@@ -1429,6 +1466,109 @@ class ApiV1(unittest.TestCase):
         for fqdn in ('acme-demo.mx', 'olmardo.com'):
             self.assertEqual(self.beta.get('/api/v1/domains/%s/export/siem' % fqdn)[0], 404, fqdn)
         self.assertEqual(sesion.Client().get('/api/v1/domains/beta-corp.mx/export/siem')[0], 401)
+
+    # RC-133 (#80): un hallazgo propio de la prueba en acme-demo.mx, para no dejar eventos de triage en los de la semilla.
+    TRIAGE = '80000000-0000-4000-8000-000000000133'
+
+    def test_9t_triage_del_hallazgo_y_metricas_de_remediacion(self):
+        """Falso positivo fuera del score con recálculo, reabrir, riesgo aceptado fuera del plan hasta su fecha y
+        resuelto con quién y cuándo en la bitácora. Solo analista y admin. Las métricas de remediación por dominio."""
+        acme = '20000000-0000-4000-8000-000000000001'
+        ok, seq, err = psql("SELECT coalesce(max(chain_seq), 0) FROM audit_log WHERE organization_id = '%s';" % acme,
+                            user='postgres')
+        self.assertTrue(ok, err)
+        ok, t0, err = psql('SELECT clock_timestamp();', user='postgres')
+        self.assertTrue(ok, err)
+        self.addCleanup(self.psql_o_falla,
+                        "BEGIN; SET LOCAL session_replication_role = replica; "
+                        "DELETE FROM score_contributions WHERE score_id IN (SELECT id FROM domain_scores "
+                        "WHERE organization_id = '{o}' AND reason = 'correction' AND computed_at > '{t}'); "
+                        "DELETE FROM domain_scores WHERE organization_id = '{o}' AND reason = 'correction' "
+                        "AND computed_at > '{t}'; "
+                        "DELETE FROM findings WHERE id = '{f}'; "
+                        "DELETE FROM audit_log WHERE organization_id = '{o}' AND chain_seq > {s}; COMMIT;"
+                        .format(o=acme, t=t0.strip(), f=self.TRIAGE, s=int(seq)),
+                        'quedó el hallazgo de triage de prueba (RC-133)')
+        self.psql_o_falla(self.INSERTAR_CRITICO_NUEVO.replace(self.CRITICO_NUEVO, self.TRIAGE)
+                          .replace("'rc316-critico-nuevo'", "'rc133-triage'").replace("'critical'", "'high'")
+                          .replace('Crítico nuevo de prueba', 'Hallazgo de triage de prueba'),
+                          'no entró el hallazgo de triage de prueba')
+        url = '/api/v1/findings/%s/triage' % self.TRIAGE
+
+        def correcciones():
+            ok, n, err = psql("SELECT count(*) FROM domain_scores WHERE organization_id = '%s' AND reason = 'correction' "
+                              "AND computed_at > '%s';" % (acme, t0.strip()), user='postgres')
+            self.assertTrue(ok, err)
+            return int(n)
+
+        def en_el_ultimo_score():
+            ok, n, err = psql("SELECT count(*) FROM score_contributions WHERE finding_id = '%s' AND score_id = "
+                              "(SELECT id FROM domain_scores WHERE domain_id = (SELECT domain_id FROM findings "
+                              "WHERE id = '%s') ORDER BY computed_at DESC LIMIT 1);" % (self.TRIAGE, self.TRIAGE),
+                              user='postgres')
+            self.assertTrue(ok, err)
+            return int(n) == 1
+
+        # Validación y roles: el gerente no marca, el riesgo aceptado pide fecha y un estado que no existe es 422.
+        maya = sesion.login('maya.reed@acme-demo.mx')
+        self.assertEqual(maya.post(url, {'status': 'false_positive'})[0], 403)
+        self.assertEqual(self.acme.post(url, {'status': 'accepted_risk'})[0], 422)
+        self.assertEqual(self.acme.post(url, {'status': 'borrado'})[0], 422)
+        self.assertEqual(self.acme.post(url, {'status': 'resolved', 'reason': 'secret_rotated'})[0], 422)
+        self.assertEqual(self.beta.post(url, {'status': 'false_positive'})[0], 404)   # otra empresa
+        self.assertEqual(self.acme.post('/api/v1/findings/no-es-uuid/triage', {'status': 'open'})[0], 404)
+        self.assertEqual(self.acme.get('/api/v1/domains/acme-demo.mx/findings?estado=borrado')[0], 422)
+
+        # Falso positivo: sale del score, que se recalcula con 'correction', y sale en ?estado=false_positive.
+        code, body = self.acme.post(url, {'status': 'false_positive', 'note': 'Es un servidor de pruebas'})
+        self.assertEqual(code, 200, body)
+        self.assertEqual((body['status'], body['previous_status'], body['score_recalculated']),
+                         ('false_positive', 'open', True))
+        self.assertEqual(correcciones(), 1)
+        self.assertFalse(en_el_ultimo_score())
+        self.assertEqual(self.acme.post(url, {'status': 'false_positive'})[0], 409)
+        lista = self.get(self.acme, '/api/v1/domains/acme-demo.mx/findings?estado=false_positive')['items']
+        marcado = next(i for i in lista if i['id'] == self.TRIAGE)
+        self.assertEqual((marcado['status'], marcado['triage']['action'], marcado['triage']['by'],
+                          marcado['triage']['note']),
+                         ('false_positive', 'finding.false_positive', 'alex.morgan@acme-demo.mx',
+                          'Es un servidor de pruebas'))
+        abiertos = self.get(self.acme, '/api/v1/domains/acme-demo.mx/findings')['items']
+        self.assertNotIn(self.TRIAGE, [i['id'] for i in abiertos])
+
+        # Reabrir: vuelve al score con otro recálculo.
+        code, body = self.acme.post(url, {'status': 'open'})
+        self.assertEqual((code, body['score_recalculated']), (200, True), body)
+        self.assertEqual(correcciones(), 2)
+        self.assertTrue(en_el_ultimo_score())
+
+        # Riesgo aceptado con fecha: sigue en el score (sin recálculo) y sale del plan hasta esa fecha.
+        manana = (date.today() + timedelta(days=2)).isoformat()
+        code, body = self.acme.post(url, {'status': 'accepted_risk', 'review_date': manana})
+        self.assertEqual((code, body['score_recalculated'], body['review_date']), (200, False, manana), body)
+        self.assertEqual(correcciones(), 2)
+        plan = self.get(self.acme, '/api/v1/domains/acme-demo.mx/action-plan')
+        self.assertNotIn(self.TRIAGE, [i for a in plan['actions'] for i in a['finding_ids']])
+        aceptado = next(i for i in self.get(self.acme, '/api/v1/domains/acme-demo.mx/findings?estado=all')['items']
+                        if i['id'] == self.TRIAGE)
+        self.assertEqual(aceptado['triage']['review_date'], manana)
+
+        # Resuelto: con quién, cuándo y el motivo en la bitácora, y cuenta en las métricas del dominio.
+        code, body = self.acme.post(url, {'status': 'resolved'})
+        self.assertEqual((code, body['reason']), (200, 'fixed'), body)
+        ok, fila, err = psql("SELECT action || '|' || (actor_user_id IS NOT NULL)::text || '|' || (details->>'from') "
+                             "|| '|' || (details->>'reason') FROM audit_log WHERE organization_id = '%s' AND "
+                             "entity_id = '%s' ORDER BY chain_seq DESC LIMIT 1;" % (acme, self.TRIAGE), user='postgres')
+        self.assertTrue(ok, err)
+        self.assertEqual(fila.strip(), 'finding.resolved|true|accepted_risk|fixed')
+        metricas = self.get(self.acme, '/api/v1/domains/acme-demo.mx/remediation')
+        self.assertEqual(metricas['domain'], 'acme-demo.mx')
+        self.assertGreaterEqual(metricas['by_status']['resolved'], 1)
+        self.assertGreaterEqual(metricas['closed'], 1)
+        self.assertIsNotNone(metricas['closed_pct'])
+        self.assertIsNotNone(metricas['mean_time_to_remediate_days'])
+        self.assertEqual(maya.get('/api/v1/domains/acme-demo.mx/remediation')[0], 403)
+        self.assertEqual(self.beta.get('/api/v1/domains/acme-demo.mx/remediation')[0], 404)
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

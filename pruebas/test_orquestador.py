@@ -14,6 +14,7 @@ POSTGRES_PASSWORD. Para correrla, agrega -e POSTGRES_PASSWORD al docker compose 
 exportada antes en la terminal (sin escribir su valor en el comando).
 """
 import contextlib
+import hashlib
 import io
 import tempfile
 import threading
@@ -31,7 +32,8 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from cirdan import orquestador
+from cirdan import orquestador, planes
+from cirdan.alertas import outbox as alertas_outbox
 from cirdan.api import v1 as api_v1
 from cirdan.config import config
 from cirdan.db import DSN
@@ -154,13 +156,18 @@ class Orquestador(unittest.TestCase):
         self.tx.__enter__()
         self.conn.execute("SELECT set_config('app.current_org', %s, true)", (ACME,))
         renovar_carta(self.conn)
+        # Sin el tope de escaneos a mano (RC-297): aquí se piden varios del mismo dominio en una prueba. El tope y
+        # su lugar en solicitar() los prueba pruebas/test_planes.py.
+        sin_tope = mock.patch.object(planes, 'check_plan_limits', return_value=None)
+        sin_tope.start()
+        self.addCleanup(sin_tope.stop)
 
     def tearDown(self):
         self.tx.__exit__(None, None, None)
         self.conn.close()
 
-    def solicitar(self, fqdn, dns, conn=None):
-        return orquestador.solicitar(ACME, fqdn, consultar=dns, conn=conn or self.conn)
+    def solicitar(self, fqdn, dns, conn=None, trigger='on_demand'):
+        return orquestador.solicitar(ACME, fqdn, consultar=dns, conn=conn or self.conn, trigger=trigger)
 
     def uno(self, sql, *params):
         return self.conn.execute(sql, params).fetchone()
@@ -208,7 +215,9 @@ class Orquestador(unittest.TestCase):
         evidencia = self.uno('SELECT check_reason, result, observed_values FROM dns_txt_verifications WHERE id = %s',
                              scan['txt_verification_id'])
         self.assertEqual((evidencia['check_reason'], evidencia['result']), ('pre_scan', 'match'))
-        self.assertIn(TXT_ACME, evidencia['observed_values'])
+        # RC-272: el SPF no se guarda, solo su huella, y el token va tal cual, en el orden de la consulta.
+        self.assertEqual(evidencia['observed_values'],
+                         ['sha256:' + hashlib.sha256(b'v=spf1 -all').hexdigest(), TXT_ACME])
 
     def carta_con_alcance(self, actividades):
         """Una carta vigente que vence después de la de renovar_carta(), así es la que toma el escaneo (RC-59)."""
@@ -239,7 +248,7 @@ class Orquestador(unittest.TestCase):
         run = self.uno('SELECT r.status, r.attempt, r.next_retry_at, r.error FROM scan_source_runs r '
                        "JOIN data_sources d ON d.id = r.source_id WHERE r.scan_id = %s AND d.code = 'ct_logs'", s.scan_id)
         self.assertEqual((run['status'], run['attempt'], run['next_retry_at']), ('failed', 0, None))
-        self.assertIn('no autorizada por la carta (actividad 1', run['error'])
+        self.assertEqual(run['error'], 'no autorizada por la carta')  # un motivo fijo (RC-300); el detalle va en avisos
 
     def test_2c_carta_sin_alcance_no_corre_ninguna_fuente(self):
         self.carta_con_alcance(None)   # carta de antes de la 029 que nadie llenó: falla cerrado
@@ -251,6 +260,74 @@ class Orquestador(unittest.TestCase):
         ejecutar.assert_not_called()
         self.assertEqual(resumen['status'], 'failed')
         self.assertEqual(resumen['stats']['sources_unauthorized'], ['ct_logs', 'dns'])
+
+    def test_2d_el_escaneo_usa_la_carta_nueva(self):
+        # RC-272: la carta nueva vence antes que la de renovar_carta() y que la 41...01 de la semilla. Antes de la 037
+        # el escaneo tomaba la vigente de valid_until más lejano. Ahora la carga revoca las otras y el escaneo usa la
+        # nueva.
+        nueva = self.uno(
+            'INSERT INTO domain_authorizations (organization_id, domain_id, signer_name, signer_title, signer_email, '
+            'signed_document_key, signed_document_sha256, valid_from, valid_until, accepted_by, template_version, '
+            "activities) SELECT organization_id, domain_id, signer_name, signer_title, signer_email, "
+            "signed_document_key || '.rc272', signed_document_sha256, current_date, current_date + 5, accepted_by, "
+            'template_version, activities FROM domain_authorizations WHERE id = %s RETURNING id', CARTA_ACME_DEMO)['id']
+        s = self.solicitar('acme-demo.mx', responde(TXT_ACME))
+        self.assertTrue(s.aceptada, s.detalle)
+        self.assertEqual(self.uno('SELECT authorization_id FROM scans WHERE id = %s', s.scan_id)['authorization_id'],
+                         nueva)
+        otras = self.uno('SELECT count(*) AS n FROM domain_authorizations a JOIN domains d ON d.id = a.domain_id '
+                         "WHERE d.fqdn = 'acme-demo.mx' AND a.revoked_at IS NULL AND a.id <> %s", nueva)
+        self.assertEqual(otras['n'], 0)
+
+    def apagar_para_acme(self, codigo):
+        """Acme apaga la fuente (org_source_settings, #117, RC-235), en la transacción de la prueba."""
+        self.conn.execute(
+            'INSERT INTO org_source_settings (organization_id, source_id, enabled, changed_by) '
+            "SELECT %s, d.id, false, u.id FROM data_sources d, users u WHERE d.code = %s "
+            "AND u.email = 'alex.morgan@acme-demo.mx'", (ACME, codigo))
+
+    def test_235a_la_fuente_que_la_organizacion_apago_no_corre_y_el_score_es_parcial(self):
+        self.apagar_para_acme('ct_logs')
+        self.assertEqual(orquestador.fuentes_apagadas(self.conn), ['ct_logs'])
+        s = self.solicitar('acme-demo.mx', responde(TXT_ACME))
+        self.assertTrue(s.aceptada, s.detalle)
+        with mock.patch.object(orquestador, 'ejecutar', wraps=orquestador.ejecutar) as ejecutar:
+            # Sin `fuentes`: las de fuentes_activas() menos las apagadas.
+            with mock.patch.object(orquestador, 'fuentes_activas', return_value=['ct_logs', 'ejemplo']):
+                resumen = orquestador.correr(ACME, s.scan_id, 'acme-demo.mx', modo='reproducir', conn=self.conn)
+        self.assertEqual([c.args[0].FUENTE for c in ejecutar.call_args_list], ['ejemplo'])
+        self.assertEqual(resumen['status'], 'partial')
+        self.assertEqual(resumen['stats']['sources_disabled_by_org'], ['ct_logs'])
+        self.assertEqual([r['source'] for r in resumen['sources']], ['ejemplo'])
+        self.assertIsNone(self.corrida_de(s.scan_id, 'ct_logs'))
+        scan = self.uno('SELECT status, stats FROM scans WHERE id = %s', s.scan_id)
+        self.assertEqual((scan['status'], scan['stats']['sources_disabled_by_org']), ('partial', ['ct_logs']))
+        score = self.uno('SELECT partial_coverage FROM domain_scores WHERE scan_id = %s', s.scan_id)
+        self.assertIs(score['partial_coverage'], True)
+
+    def test_235b_la_apagada_tampoco_corre_si_viene_en_fuentes_y_otra_empresa_no_la_ve(self):
+        self.apagar_para_acme('ejemplo')
+        s = self.solicitar('acme-demo.mx', responde(TXT_ACME))
+        with mock.patch.object(orquestador, 'ejecutar') as ejecutar:
+            resumen = orquestador.correr(ACME, s.scan_id, 'acme-demo.mx', fuentes=['ejemplo'], modo='reproducir',
+                                         conn=self.conn)
+        ejecutar.assert_not_called()
+        self.assertEqual(resumen['status'], 'failed')   # no corrió ninguna: nada que comparar
+        self.assertEqual(resumen['stats']['sources_disabled_by_org'], ['ejemplo'])
+        # Con RLS, Beta no ve lo que apagó Acme.
+        self.conn.execute("SELECT set_config('app.current_org', %s, true)", (BETA,))
+        self.assertEqual(orquestador.fuentes_apagadas(self.conn), [])
+        self.conn.execute("SELECT set_config('app.current_org', %s, true)", (ACME,))
+
+    def test_235c_una_fila_encendida_es_lo_mismo_que_no_tenerla(self):
+        self.apagar_para_acme('ejemplo')
+        self.conn.execute("UPDATE org_source_settings SET enabled = true")
+        self.assertEqual(orquestador.fuentes_apagadas(self.conn), [])
+        s = self.solicitar('acme-demo.mx', responde(TXT_ACME))
+        resumen = orquestador.correr(ACME, s.scan_id, 'acme-demo.mx', fuentes=['ejemplo'], modo='reproducir',
+                                     conn=self.conn)
+        self.assertEqual(resumen['status'], 'completed')
+        self.assertNotIn('sources_disabled_by_org', resumen['stats'])
 
     def test_2_corre_el_recolector_grabado_y_cierra_el_escaneo(self):
         s = self.solicitar('acme-demo.mx', responde(TXT_ACME))
@@ -473,6 +550,26 @@ class Orquestador(unittest.TestCase):
             orquestador.correr(ACME, s.scan_id, 'acme-demo.mx', fuentes=['github'], modo='reproducir', conn=self.conn)
         return self.uno('SELECT id::text FROM findings WHERE fingerprint = %s', bytes.fromhex(huella))['id']
 
+    def test_2h0_un_critico_nuevo_deja_su_alerta_a_teams_en_su_transaccion(self):
+        """RC-114: el outbox. El secreto crítico que abre el escaneo deja su alerta finding.created y una entrega
+        pendiente por integración de Teams encendida, en la misma transacción. Reescanear el mismo no repite la alerta.
+        Con la conexión de la prueba no se lanza el hilo que despacha: lo prueba pruebas/test_alertas.py."""
+        teams = str(uuid.uuid4())
+        url = 'https://prod-1.westus.logic.azure.com/workflows/x/triggers/manual/paths/invoke?sig=CIRDAN_FAKE_firma'
+        self.conn.execute("INSERT INTO integrations (id, organization_id, kind, name, endpoint, secret_enc, config) "
+                          "VALUES (%s, %s, 'webhook', 'Microsoft Teams', 'prod-1.westus.logic.azure.com', %s, "
+                          "'{\"formato\": \"teams\"}')", (teams, ACME, alertas_outbox.cifrar_url(teams, url)))
+        with mock.patch.object(alertas_outbox, 'despachar_en_segundo_plano') as hilo:
+            finding_id = self.escanear_secreto_github('2026-09-20T00:00:00+00:00')
+            hilo.assert_not_called()
+        alerta = self.uno("SELECT id::text, severity, payload->>'rule_code' AS regla FROM alerts "
+                          "WHERE finding_id = %s AND event_type = 'finding.created'", finding_id)
+        self.assertEqual((alerta['severity'], alerta['regla']), ('critical', 'secret_in_public_repo'))
+        entrega = self.uno('SELECT integration_id::text, status FROM deliveries WHERE alert_id = %s', alerta['id'])
+        self.assertEqual((entrega['integration_id'], entrega['status']), (teams, 'pending'))
+        self.escanear_secreto_github('2026-09-20T00:00:00+00:00')   # sigue abierto: no es nuevo
+        self.assertEqual(self.uno("SELECT count(*) AS n FROM alerts WHERE finding_id = %s", finding_id)['n'], 1)
+
     def test_2h_un_secreto_rotado_no_se_reabre_sin_un_commit_posterior(self):
         finding_id = self.escanear_secreto_github('2026-09-20T00:00:00+00:00')
         self.conn.execute("UPDATE findings SET status = 'resolved', resolved_at = now() WHERE id = %s", (finding_id,))
@@ -616,10 +713,10 @@ class Orquestador(unittest.TestCase):
             self.assertTrue(s.aceptada, s.detalle)
             return s.scan_id
         # Un escaneo caído (sin score) pedido antes del más viejo de los dos scores y que terminó después: cuenta por
-        # finished_at. queued_at es de antes de la consulta TXT y puede quedar antes del score del escaneo anterior.
+        # finished_at. queued_at (hoy, antes de los scores de 2098 y 2099) no cuenta, y desde la 035 (RC-285) no cambia.
         caido = solicitar()
-        self.conn.execute("UPDATE scans SET status = 'failed', queued_at = '2098-12-31T23:00:00+00:00', "
-                          "finished_at = '2099-01-01T13:00:00+00:00' WHERE id = %s", (caido,))
+        self.conn.execute("UPDATE scans SET status = 'failed', finished_at = '2099-01-01T13:00:00+00:00' WHERE id = %s",
+                          (caido,))
         corrida = ('INSERT INTO scan_source_runs (organization_id, scan_id, source_id, status) VALUES (%s, %s, %s, %s) '
                    'ON CONFLICT (scan_id, source_id) DO UPDATE SET status = EXCLUDED.status')
         self.conn.execute(corrida, (ACME, caido, uno['source_id'], 'failed'))
@@ -631,13 +728,11 @@ class Orquestador(unittest.TestCase):
         self.conn.execute(corrida, (ACME, caido, uno['source_id'], 'succeeded'))
         self.assertEqual(recurrencia(), ['new', 'new', 'new', 'new'])
         # Terminó antes del más viejo de los dos scores: ya no cuenta, ese score es posterior y tiene la foto
-        self.conn.execute("UPDATE scans SET queued_at = '2098-12-31T12:00:00+00:00', "
-                          "finished_at = '2098-12-31T13:00:00+00:00' WHERE id = %s", (caido,))
+        self.conn.execute("UPDATE scans SET finished_at = '2098-12-31T13:00:00+00:00' WHERE id = %s", (caido,))
         self.assertEqual(recurrencia(), ['new', 'recurring', 'new', 'new'])
         # Un escaneo posterior en el que no respondió ninguna fuente guarda score sin 'uno', pero no cuenta
         vacio = solicitar()
-        self.conn.execute("UPDATE scans SET status = 'failed', queued_at = '2099-01-04T00:00:00+00:00', "
-                          "finished_at = '2099-01-04T01:00:00+00:00', "
+        self.conn.execute("UPDATE scans SET status = 'failed', finished_at = '2099-01-04T01:00:00+00:00', "
                           "stats = '{\"sources_ok\": 0, \"sources_failed\": 1}' WHERE id = %s", (vacio,))
         score('2099-01-04T01:00:00+00:00', 'scan', [], scan_id=vacio)
         self.assertEqual(recurrencia(), ['new', 'recurring', 'new', 'new'])
@@ -719,8 +814,9 @@ class Orquestador(unittest.TestCase):
                          {'config/.env': 'open', 'web/.env': 'open', 'web/viejo.env': 'resolved'})
         self.assertEqual([self.abiertos('title', h).popitem()[1] for h in (de_sitio, de_los_dos)], ['resolved', 'open'])
         self.assertEqual((resumen['status'], resumen['stats']['sources_partial']), ('partial', ['github']))
-        self.assertEqual(resumen['stats']['rules_without_coverage'],
-                         ['email_in_public_commits', 'file_share_link_in_repo'])   # sin hallazgos
+        self.assertEqual(resumen['stats']['rules_without_coverage'],   # sin hallazgos, también los de flujos (#106)
+                         ['email_in_public_commits', 'file_share_link_in_repo', 'gha_unpinned_action',
+                          'gha_untrusted_code'])
         self.assertTrue(resumen['sources'][0]['cobertura_parcial'])
         self.assertTrue(self.uno('SELECT partial_coverage FROM domain_scores WHERE scan_id = %s',
                                  s.scan_id)['partial_coverage'])
@@ -1304,7 +1400,8 @@ class Orquestador(unittest.TestCase):
             antes.append(len(red.de('api.certspotter.com')))
             red.certspotter_caido = False
         self.exige_cupo('ct_logs', 2 * crtsh.MAX_CONSULTAS)
-        s = self.solicitar('acme-demo.mx', responde(TXT_ACME))
+        # Programado: uno a mano no reintenta ct_logs si ya gastó consultas (RC-297, cirdan/planes.py)
+        s = self.solicitar('acme-demo.mx', responde(TXT_ACME), trigger='scheduled')
         with tempfile.TemporaryDirectory() as d, mock.patch.object(crtsh, 'CARPETA_GRABADAS', Path(d)), \
                 mock.patch.object(transporte, 'descargar', descargar), \
                 mock.patch.object(crtsh.time, 'sleep', lambda s: None), \
@@ -1466,14 +1563,14 @@ class Orquestador(unittest.TestCase):
         self.assertEqual(resumen['status'], 'failed')
         run = self.corrida(s.scan_id)
         # sigue como la dejó el abandono, que conserva el error del primer intento: no 'succeeded' sin error
-        self.assertEqual((run['status'], run['attempt'], run['error']), ('failed', 1, FALLA.error))
+        self.assertEqual((run['status'], run['attempt'], run['error']), ('failed', 1, 'no respondió'))  # motivo (RC-300)
 
     def test_3i_la_fila_suma_las_consultas_de_sus_intentos_y_guarda_los_errores_anteriores(self):
         s = self.solicitar('acme-demo.mx', responde(TXT_ACME))
         resumen = self.en_vivo(s, [FALLA, FALLA, BIEN], lambda segundos: None)
         fuente = resumen['sources'][0]
         self.assertEqual((fuente['status'], fuente['consultas']), ('succeeded', 3))
-        self.assertEqual(fuente['avisos'], ['Intento 1: crt.sh no respondió', 'Intento 2: crt.sh no respondió'])
+        self.assertEqual(fuente['avisos'], ['Intento 1: no respondió', 'Intento 2: no respondió'])  # motivos (RC-300)
         guardado = self.uno('SELECT raw_payload FROM scan_source_runs WHERE scan_id = %s', s.scan_id)['raw_payload']
         self.assertEqual((guardado['consultas'], guardado['avisos']), (3, fuente['avisos']))  # `ejemplo` guarda raw_payload
 
@@ -1620,15 +1717,16 @@ class Orquestador(unittest.TestCase):
         # puede quedar cupo, pero no el máximo de una corrida completa
         self.assertEqual(texto, 'Sin cupo diario: ct_logs no tiene cupo para una corrida completa hoy (día UTC).')
         run = self.corrida_de(s.scan_id, 'ct_logs')
-        self.assertEqual((run['status'], run['attempt'], run['next_retry_at'], run['error']), ('failed', 0, None, texto))
+        self.assertEqual((run['status'], run['attempt'], run['next_retry_at'], run['error']), ('failed', 0, None, 'sin cupo'))
         self.assertEqual((run['raw_payload']['consultas'], run['raw_payload']['avisos']), (0, [texto]))  # ct_logs guarda raw_payload
         fuente = resumen['sources'][1]
-        self.assertEqual((fuente['source'], fuente['status'], fuente['error']), ('ct_logs', 'failed', texto))
+        self.assertEqual((fuente['source'], fuente['status'], fuente['error']), ('ct_logs', 'failed', 'sin cupo'))
         self.assertEqual((resumen['status'], resumen['stats']['sources_failed']), ('partial', 1))  # `ejemplo` sí respondió
         self.assertEqual(self.cupo('ct_logs')[1], usadas)  # la reserva que no cupo no dejó nada
 
     def test_3n2_si_el_cupo_se_acaba_entre_reintentos_la_fuente_queda_fallida(self):
-        s = self.solicitar('acme-demo.mx', responde(TXT_ACME))
+        # Programado: uno a mano no reintenta ct_logs si ya gastó consultas (RC-297, cirdan/planes.py)
+        s = self.solicitar('acme-demo.mx', responde(TXT_ACME), trigger='scheduled')
         limite, usadas, _ = self.cupo('ct_logs')
         self.assertIsNotNone(limite)
         if limite - usadas < 0:  # el ajuste registra lo gastado de más: lo usado hoy puede pasar del límite
@@ -1645,12 +1743,13 @@ class Orquestador(unittest.TestCase):
         self.assertEqual(sum(esperas), 60)  # solo la espera del primer reintento
         run = self.corrida_de(s.scan_id, 'ct_logs')
         self.assertEqual((run['status'], run['attempt'], run['next_retry_at']), ('failed', 1, None))
-        self.assertEqual(run['raw_payload']['avisos'], ['Intento 1: crt.sh no respondió', orquestador.SIN_CUPO % 'ct_logs'])
+        self.assertEqual(run['raw_payload']['avisos'], ['Intento 1: no respondió', orquestador.SIN_CUPO % 'ct_logs'])
         self.assertEqual(resumen['status'], 'failed')  # su única fuente falló
         self.assertEqual(self.cupo('ct_logs')[1], usadas + FALLA.consultas)  # lo gastado de más se registra igual
 
     def test_3o_la_reserva_y_el_ajuste_dejan_en_daily_used_lo_que_se_gasto(self):
-        s = self.solicitar('acme-demo.mx', responde(TXT_ACME))
+        # Programado: uno a mano no reintenta ct_logs si ya gastó consultas (RC-297, cirdan/planes.py)
+        s = self.solicitar('acme-demo.mx', responde(TXT_ACME), trigger='scheduled')
         reservadas = crtsh.MAX_CONSULTAS
         _, usadas = self.exige_cupo('ct_logs', 2 + reservadas)  # 2 intentos de 1 consulta y la reserva del tercero
         durante = []
@@ -1698,6 +1797,11 @@ class Orquestador(unittest.TestCase):
 
     def test_3r_el_cupo_de_un_dia_viejo_se_reinicia(self):
         """Como postgres deja ct_logs lleno ayer. Después corre como cirdan_app en la misma transacción, que se deshace."""
+        # Deshace la carta de setUp: desde la 037 (RC-272) dos cartas sin confirmar del mismo dominio en dos conexiones
+        # se esperan una a otra (candado del dominio y la revocación de la anterior), y esta prueba quedaría colgada.
+        self.tx.__exit__(None, None, None)
+        self.tx = self.conn.transaction(force_rollback=True)
+        self.tx.__enter__()
         pg = conexion_postgres()
         tx = pg.transaction(force_rollback=True)
         tx.__enter__()
@@ -1707,7 +1811,7 @@ class Orquestador(unittest.TestCase):
                        "WHERE code = 'ct_logs'", (ayer,))
             pg.execute('SET LOCAL ROLE cirdan_app')  # desde aquí, con los permisos de la API
             pg.execute("SELECT set_config('app.current_org', %s, true)", (ACME,))
-            renovar_carta(pg)  # la de setUp está en otra transacción que esta conexión no ve
+            renovar_carta(pg)  # la de setUp ya se deshizo
             s = self.solicitar('acme-demo.mx', responde(TXT_ACME), conn=pg)
             resumen = self.en_vivo(s, [BIEN], lambda segundos: None, fuentes=('ct_logs',), conn=pg)
             self.assertEqual(resumen['sources'][0]['status'], 'succeeded')  # lo de ayer no cuenta hoy
@@ -1853,14 +1957,30 @@ class Orquestador(unittest.TestCase):
         with mock.patch.object(orquestador, 'transaction', lambda org: contextlib.nullcontext(self.conn)):
             orquestador.marcar_fallido(ACME, s.scan_id, KeyboardInterrupt())  # Ctrl+C no trae texto
         run = self.corrida(s.scan_id)
-        self.assertEqual((run['status'], run['next_retry_at'], run['error']), ('failed', None, 'KeyboardInterrupt'))
+        self.assertEqual((run['status'], run['next_retry_at'], run['error']), ('failed', None, 'error interno'))  # RC-300
 
     def test_9e_marcar_fallido_con_ctrl_c_deja_el_motivo_en_el_escaneo(self):
         s = self.solicitar('acme-demo.mx', responde(TXT_ACME))
         with mock.patch.object(orquestador, 'transaction', lambda org: contextlib.nullcontext(self.conn)):
             orquestador.marcar_fallido(ACME, s.scan_id, KeyboardInterrupt())
         scan = self.uno('SELECT status, stats FROM scans WHERE id = %s', s.scan_id)
-        self.assertEqual((scan['status'], scan['stats']['error']), ('failed', 'KeyboardInterrupt'))
+        self.assertEqual((scan['status'], scan['stats']['error']), ('failed', 'error interno'))  # RC-300: el texto, al log
+
+    def test_9f_un_error_de_la_base_no_se_guarda_y_va_al_log_con_el_id(self):
+        """RC-300: el texto de una excepción de psycopg (tabla, restricción y valores) no queda en scan_source_runs.error,
+        ni en los avisos de los intentos ni en el resumen. Queda 'error interno' y el texto va al log con el escaneo."""
+        s = self.solicitar('acme-demo.mx', responde(TXT_ACME))
+        texto = ('UniqueViolation: duplicate key value violates unique constraint "assets_organization_id_kind_value_key"'
+                 '\nDETAIL:  Key (organization_id, kind, value)=(%s, subdomain, secreto.acme-demo.mx) already exists.' % ACME)
+        roto = SimpleNamespace(**dict(vars(FALLA), error=texto))
+        with self.assertLogs('cirdan.orquestador', 'WARNING') as logs:
+            resumen = self.en_vivo(s, [roto] * (contrato.MAX_INTENTO + 1), lambda segundos: None)
+        run = self.corrida_de(s.scan_id, 'ejemplo')
+        self.assertEqual((run['status'], run['error']), ('failed', 'error interno'))
+        self.assertEqual(resumen['sources'][0]['error'], 'error interno')
+        self.assertNotIn('secreto', repr((run, resumen)))
+        self.assertTrue(all(aviso.endswith('error interno') for aviso in run['raw_payload']['avisos']))
+        self.assertTrue(any(s.scan_id in linea and 'secreto.acme-demo.mx' in linea for linea in logs.output))
 
     def test_10_un_dominio_de_otra_empresa_no_existe_para_mi(self):
         s = self.solicitar('olmardo.com', responde('cirdan-verification=ab439d2b39a7'))

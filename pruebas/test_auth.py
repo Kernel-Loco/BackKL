@@ -119,6 +119,20 @@ class Login(unittest.TestCase):
         replay = Client()
         self.assertEqual(replay.get(AUTH + '/me', headers={'Cookie': 'lt_session=' + stolen})[0], 401)
 
+    def test_5b_volver_a_entrar_cierra_la_sesion_anterior_del_navegador(self):
+        # V7.2.4 de ASVS (#75, RC-136): el navegador manda su cookie vieja al volver a entrar, y esa sesión se cierra en
+        # el servidor, no solo se reemplaza la cookie.
+        client = sesion.login(JORDAN)
+        vieja = client.cookie().value
+        codigo, cuerpo = sesion.post_login(client, JORDAN, PASSWORD)
+        self.assertEqual(codigo, 200, cuerpo)
+        codigo, _ = client.post(AUTH + '/mfa/verify', {'mfa_token': cuerpo['mfa_token'], 'code': sesion.next_code(JORDAN)})
+        self.assertEqual(codigo, 200)
+        nueva = client.cookie().value
+        self.assertNotEqual(nueva, vieja)
+        self.assertEqual(Client().get(AUTH + '/me', headers={'Cookie': 'lt_session=' + vieja})[0], 401)
+        self.assertEqual(client.get(AUTH + '/me')[0], 200)
+
     def test_6_cinco_fallos_bloquean_el_correo(self):
         client = Client()
         email = 'bloqueo-%s@acme-demo.mx' % secrets.token_hex(4)
@@ -592,11 +606,13 @@ class Login(unittest.TestCase):
             's.refund_login_attempt(e, ip, t)\n'
             'sin = v.exists(*llaves)\n'
             't = s.take_login_attempt(e, ip)\n'
-            'for k in llaves: v.pexpire(k, 1)\n'
-            'time.sleep(0.05)\n'
+            # Con los comandos de cirdan_api (RC-292): EXPIRE de 1 s en vez de PEXPIRE y PEXPIRETIME en vez de TTL.
+            'for k in llaves: v.expire(k, 1)\n'
+            'time.sleep(1.1)\n'
             's.register_fail(e, ip)\n'
             's.refund_login_attempt(e, ip, t)\n'
-            'print(json.dumps([sin] + [int(v.get(k) or 0) for k in llaves] + [v.ttl(k) for k in llaves]))')
+            'resta = lambda k: -(-(v.pexpiretime(k) - int(time.time() * 1000)) // 1000)\n'
+            'print(json.dumps([sin] + [int(v.get(k) or 0) for k in llaves] + [resta(k) for k in llaves]))')
         sin, correo, ip, *ttl = json.loads(salida)
         self.assertEqual(sin, 0, 'sin contadores, la devolución no los crea')
         self.assertEqual((correo, ip), (1, 1), 'el fallo de la ventana nueva sigue contando')

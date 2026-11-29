@@ -125,7 +125,7 @@ Fecha: [fecha]
 | 1 | Subdominios y certificados vencidos o por vencer, y dominios parecidos | Registros públicos de certificados (crt.sh y, desde el 23 oct 2026, Cert Spotter), fuentes públicas de subdominios con subfinder en modo pasivo, sin fuerza bruta, y DNS público para saber si un nombre todavía resuelve | No | 15 oct 2026 |
 | 2 | Registros A, AAAA, MX, TXT y NS, y configuración de SPF y DMARC | DNS público | No, son consultas DNS normales | 21 oct 2026 |
 | 3 | Registrador, fechas y vencimiento del dominio, y ubicación, proveedor y CDN de sus IPs | RDAP (WHOIS por el puerto 43 solo como respaldo) y una base local de geolocalización (DB-IP Lite) | No | 23 oct 2026 |
-| 4 | Secretos expuestos y correos en commits | Repositorios públicos de la organización de GitHub ligada al dominio | No | 27 oct 2026 |
+| 4 | Secretos expuestos y correos en commits y, desde el 4 dic 2026, flujos de GitHub Actions inseguros | Repositorios públicos de la organización de GitHub ligada al dominio, también los archivos de sus flujos de GitHub Actions, que solo se leen y nunca se ejecutan | No | 27 oct 2026 |
 | 5 | Servicios y dispositivos expuestos | Shodan e InternetDB, con datos que ya recolectaron | No | 27 oct 2026 |
 | 6 | Tecnologías web, servidor y versiones | Visita web normal a los sitios del dominio | Sí, como cualquier visitante | 6 nov 2026 |
 | 7 | Correos del dominio en brechas conocidas | Have I Been Pwned, por dominio si la empresa lo verificó o por cada correo encontrado si no | No | 30 nov 2026 |

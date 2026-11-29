@@ -23,11 +23,14 @@ from pathlib import Path
 RAIZ = Path(__file__).resolve().parents[1]
 ARCHIVOS = ['docker-compose.yml', 'docker-compose.despliegue.yml']
 ORIGEN = 'https://lowtidesec.com'
+# Un token falso nuevo vive en pruebas/fixtures/ (AGENTS regla 7): el job de seguridad marca uno fuera de ahí.
+FALSOS = json.loads((RAIZ / 'pruebas' / 'fixtures' / 'tokens' / 'despliegue.json').read_text('utf-8'))
 
 ENV_FALSO = {
     'POSTGRES_PASSWORD': 'CIRDAN_FAKE_pg',
     'CIRDAN_APP_PASSWORD': 'CIRDAN_FAKE_app',
     'VALKEY_PASSWORD': 'CIRDAN_FAKE_valkey',
+    'VALKEY_ADMIN_PASSWORD': FALSOS['valkey_admin'],
     'TOTP_ENCRYPTION_KEY': 'CIRDAN_FAKE_totp',
     'ALLOWED_ORIGINS': ORIGEN,
     'TUNNEL_TOKEN': 'CIRDAN_FAKE_tunel',
@@ -274,6 +277,36 @@ class Despliegue(unittest.TestCase):
         self.assertEqual(doc.count('iptables -I DOCKER-USER ' + regla), 1)
         self.assertEqual(set(re.findall(r'! -s ([0-9.]+)/32', doc)), {str(api)})
 
+    def test_16c_inteligencia_solo_con_su_profile_y_sin_llaves_de_la_api(self):
+        # RC-127: la carga de KEV y EPSS no se enciende con `up -d` (test_1). Con su profile corre su módulo con el rol
+        # cirdan_intel, sin init: true (RC-324), sin puertos ni NET_RAW y sin las llaves ni la contraseña de la API.
+        rc, salida = _config(ENV_FALSO, perfiles=('inteligencia',))
+        self.assertEqual(rc, 0, salida[-500:])
+        s = json.loads(salida)['services']['inteligencia']
+        self.assertEqual((s['command'], s['profiles']), (['python', '-m', 'cirdan.inteligencia'], ['inteligencia']))
+        self.assertNotIn('init', list(s))
+        self.assertFalse(s.get('ports'))
+        self.assertIn('NET_RAW', s.get('cap_drop') or [])
+        for llave in ('CIRDAN_APP_PASSWORD', 'TOTP', 'PASSWORD_HASH', 'CARTA', 'SOURCE_KEYS', 'IA_', 'CORREO'):
+            self.assertEqual([k for k in s['environment'] if k.startswith(llave)], [], llave)
+
+    def test_16d_retencion_solo_con_su_profile_y_con_su_propio_rol(self):
+        # RC-257: la retención de 12 meses no se enciende con `up -d` (test_1). Con su profile corre su módulo con
+        # cirdan_retention, sin init: true (RC-324), sin puertos ni NET_RAW y sin la contraseña ni las llaves de la API.
+        rc, salida = _config(ENV_FALSO, perfiles=('retencion',))
+        self.assertEqual(rc, 0, salida[-500:])
+        s = json.loads(salida)['services']['retencion']
+        self.assertEqual((s['command'], s['profiles']), (['python', '-m', 'cirdan.retencion'], ['retencion']))
+        self.assertNotIn('init', list(s))
+        self.assertFalse(s.get('ports'))
+        self.assertIn('NET_RAW', s.get('cap_drop') or [])
+        self.assertIn('CIRDAN_RETENTION_PASSWORD', s['environment'])
+        # Sin CIRDAN_APP_PASSWORD el módulo no puede importar cirdan.db, que la pide al cargarse.
+        fuente = (RAIZ / 'cirdan' / 'retencion.py').read_text(encoding='utf-8')
+        self.assertNotRegex(fuente, r'(?m)^\s*(from cirdan\.db import|import cirdan\.db|from cirdan import .*db)')
+        for llave in ('CIRDAN_APP_PASSWORD', 'TOTP', 'PASSWORD_HASH', 'CARTA', 'SOURCE_KEYS', 'IA_', 'CORREO'):
+            self.assertEqual([k for k in s['environment'] if k.startswith(llave)], [], llave)
+
     def test_16_programador_solo_con_su_profile_y_sin_imds(self):
         # RC-52: el programador no se enciende con `up -d` (test_1). Con su profile sale por default, sin puertos, sin
         # la IP fija de la API ni NET_RAW, con el registro rotado y sin las llaves de Key Vault.
@@ -288,7 +321,10 @@ class Despliegue(unittest.TestCase):
         self.assertNotIn('ipv4_address', (s.get('networks') or {}).get('default') or {})
         self.assertIn('NET_RAW', s.get('cap_drop') or [])
         self.assertEqual(s['logging'], cfg['services']['db']['logging'])
-        self.assertTrue(s['init'])
+        # RC-324: sin init: true en api y programador. Con init: true el PID 1 sería tini, volcable y con todo el
+        # entorno, y cirdan.init (que sí se marca no volcable) quedaría como PID 2.
+        for nombre in ('api', 'programador'):
+            self.assertNotIn('init', list(cfg['services'][nombre]), nombre)
         self.assertEqual(s['stop_grace_period'], '1m0s')  # tiempos-3: detener() alcanza a cerrar los escaneos
         for llave in ('TOTP', 'PASSWORD_HASH', 'CARTA', 'IA_', 'CORREO'):
             self.assertEqual([k for k in s['environment'] if k.startswith(llave)], [], llave)
@@ -300,7 +336,10 @@ class Despliegue(unittest.TestCase):
         rc, salida = _config(con_imagenes, archivos=ARCHIVOS + ['docker-compose.imagenes.yml'],
                              perfiles=('programador',))
         self.assertEqual(rc, 0, salida[-500:])
-        self.assertEqual(json.loads(salida)['services']['programador'].get('healthcheck'), {'disable': True})
+        firmadas = json.loads(salida)['services']
+        self.assertEqual(firmadas['programador'].get('healthcheck'), {'disable': True})
+        for nombre in ('api', 'programador'):
+            self.assertNotIn('init', list(firmadas[nombre]), nombre)
         # En la VM va COMPOSE_PROFILES=programador en el .env (docs/despliegue.md, 'Escaneos programados'): así cada
         # `up -d --build` también lo recrea con el código nuevo.
         rc, salida = _config(dict(ENV_FALSO, COMPOSE_PROFILES='programador'))

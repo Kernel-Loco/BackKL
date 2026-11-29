@@ -26,11 +26,11 @@ from psycopg import IsolationLevel
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
-from cirdan import alcance_carta, cartas, orquestador, reporte, reporte_tecnico, siem
+from cirdan import alcance_carta, cartas, orquestador, reporte, reporte_tecnico, siem, triage
 from cirdan.api.llaves import SIN_SESION
 from cirdan.auth import sessions
-from cirdan.auth.deps import (Session, api_key_or_roles, client_ip, current_session, in_scope, require_roles,
-                              session_or_api_key)
+from cirdan.auth.deps import (ROL_LLAVE, SIN_PERMISO, Session, api_key_or_roles, client_ip, current_session, in_scope,
+                              require_roles, session_or_api_key)
 from cirdan.exportar import ATRIBUCION_POR_FUENTE, csv_con_bom
 from cirdan.orquestador.txt import esperado as txt_esperado
 from cirdan.orquestador import txt as dns_txt
@@ -41,7 +41,8 @@ router = APIRouter(prefix='/api/v1', tags=['portal'])
 SEVERIDADES = ('critical', 'high', 'medium', 'low')
 # Lista, CSV, explicación y comparación de hallazgos: como en el portal (src/config/permissions.ts), el gerente no los ve y se
 # queda con los conteos por severidad de GET /domains (RC-280). Una llave de API entra igual.
-LEE_HALLAZGOS = api_key_or_roles('analyst', 'admin')
+ROLES_HALLAZGOS = ('analyst', 'admin')
+LEE_HALLAZGOS = api_key_or_roles(*ROLES_HALLAZGOS)
 
 # ---------------------------------------------------------------- características del reto
 # Desde #23 vienen guardadas en la evidencia. Para los hallazgos de la semilla, que no las traen, se calculan
@@ -167,7 +168,7 @@ SELECT d.id::text, d.fqdn::text, d.status, d.last_scan_at, d.next_scan_at,
   FROM domains d
   LEFT JOIN LATERAL (SELECT * FROM domain_authorizations x WHERE x.domain_id = d.id
                       ORDER BY (x.revoked_at IS NULL AND current_date BETWEEN x.valid_from AND x.valid_until) DESC,
-                               x.valid_until DESC LIMIT 1) a ON true
+                               x.created_at DESC, x.valid_until DESC LIMIT 1) a ON true
   LEFT JOIN LATERAL (SELECT v.result, v.checked_at FROM dns_txt_verifications v
                       WHERE v.domain_id = d.id ORDER BY v.checked_at DESC LIMIT 1) t ON true
   LEFT JOIN LATERAL (SELECT ds.score, rs.band_medium_from, rs.band_high_from, rs.band_critical_from FROM domain_scores ds
@@ -292,15 +293,29 @@ def _revisar_empresa_y_carta(conn, session, end):
     return organization['limit']
 
 
-def _dominio_para_carta(conn, session, request, fqdn, end, token, renovar=False):
+# Una carta que empieza después de hoy no entra mientras el dominio tenga otra vigente (RC-272): al cargarse revocaría
+# la vigente y el dominio quedaría sin carta hasta su inicio. Es la misma regla que el trigger
+# domain_authorizations_una_vigente() de la migración 037, que queda de segundo candado.
+CARTA_FUTURA = ('El dominio ya tiene una carta vigente. Una carta que empieza después de hoy se carga el día que '
+                'empieza.')
+CARTA_FUTURA_SQL = (
+    'SELECT %s::date > current_date AND EXISTS (SELECT 1 FROM domain_authorizations WHERE domain_id = %s '
+    'AND revoked_at IS NULL AND current_date BETWEEN valid_from AND valid_until) AS futura')
+
+
+def _dominio_para_carta(conn, session, request, fqdn, end, token, renovar=False, start=None):
     """(domain_id, nuevo) del dominio al que va una carta, dentro de la transacción de `conn`.
 
     Con `renovar` (RC-211), un fqdn que ya existe en la empresa y no está removed recibe otra carta en
-    domain_authorizations. Si no, nace el dominio como en el alta (RC-59): tope de dominios y domain.added."""
+    domain_authorizations. Si no, nace el dominio como en el alta (RC-59): tope de dominios y domain.added.
+    Con `start`, una carta que empieza después de hoy para un dominio con otra vigente da 409 (RC-272), antes de
+    guardar el PDF."""
     limit = _revisar_empresa_y_carta(conn, session, end)
     if renovar:
         row = conn.execute("SELECT id::text FROM domains WHERE fqdn = %s AND status <> 'removed'", (fqdn,)).fetchone()
         if row:
+            if start is not None and conn.execute(CARTA_FUTURA_SQL, (start, row['id'])).fetchone()['futura']:
+                raise HTTPException(409, CARTA_FUTURA)
             return row['id'], False
     count = conn.execute("SELECT count(*) AS total FROM domains WHERE status <> 'removed'").fetchone()['total']
     if count >= limit:
@@ -398,7 +413,7 @@ def verify_domain_txt(fqdn: str, request: Request, session: Session = Depends(re
             'observed_values, resolver_ip, result, checked_at) VALUES (%s, %s, %s, %s, %s, %s, %s, clock_timestamp()) '
             'RETURNING checked_at',
             (session.org_id, domain['id'], 'onboarding', esperado,
-             [esperado] if resultado == 'match' else None, consulta.resolver_ip, resultado),
+             dns_txt.guardables([esperado]) if resultado == 'match' else None, consulta.resolver_ip, resultado),
         ).fetchone()['checked_at']
         choque = False
         if resultado == 'match' and domain['status'] == 'pending_verification':
@@ -468,7 +483,9 @@ SELECT f.id::text, f.evidence, a.value AS asset, a.asset_type, a.first_seen_at A
                         AND x.score_id = (SELECT ds.id FROM domain_scores ds WHERE ds.domain_id = f.domain_id
                                            ORDER BY ds.computed_at DESC LIMIT 1)) sc_score ON true
  WHERE d.fqdn = %s AND f.status = 'open'
- ORDER BY array_position(ARRAY['critical','high','medium','low'], coalesce(sc_score.severity, f.severity)),
+ ORDER BY (c.intel_updated_at IS NOT NULL AND c.in_kev IS TRUE) DESC,
+                    c.epss_score DESC NULLS LAST,
+                    array_position(ARRAY['critical','high','medium','low'], coalesce(sc_score.severity, f.severity)),
                     f.detected_at DESC, f.id
 '''
 
@@ -483,17 +500,111 @@ def _finding(f):
         'base_severity': f['base_severity'], 'status': f['status'], 'recurrence': f['recurrence'],
         'cve_id': f['cve_id'], 'cvss': float(f['cvss']) if f['cvss'] is not None else None,
         'epss': float(f['epss']) if f['epss'] is not None else None, 'in_kev': f['in_kev'],
+        'threat_note': plan_accion.AVISO_KEV if f['in_kev'] else None,
         'evidence': evidence, 'caracteristicas': caracteristicas(f),
         'frameworks': _marcos(f),
         'detected_at': f['detected_at'], 'last_scan_id': f['last_scan_id'],
     }
 
 
-@router.get('/domains/{fqdn}/findings', summary='Hallazgos abiertos del dominio, de más a menos severo')
-def domain_findings(fqdn: str, session: Session = Depends(LEE_HALLAZGOS)):
+# Con ?estado=, la misma consulta para los hallazgos en triage (RC-133): el portal lista los marcados para reabrirlos.
+FINDINGS_POR_ESTADO_SQL = FINDINGS_SQL.replace("AND f.status = 'open'", 'AND f.status = ANY(%s)')
+assert FINDINGS_POR_ESTADO_SQL != FINDINGS_SQL
+Estado = Literal['open', 'accepted_risk', 'false_positive', 'resolved', 'all']
+
+# El último evento de triage de cada hallazgo (RC-133), en una sola consulta: audit_log no tiene índice por entidad.
+TRIAGE_SQL = """
+SELECT DISTINCT ON (al.entity_id) al.entity_id::text AS id, al.action, al.occurred_at, al.details,
+       u.email::text AS by_email
+  FROM audit_log al
+  LEFT JOIN users u ON u.organization_id = al.organization_id AND u.id = al.actor_user_id
+ WHERE al.entity_type = 'finding' AND al.entity_id = ANY(%s::uuid[]) AND al.action = ANY(%s)
+ ORDER BY al.entity_id, al.occurred_at DESC, al.chain_seq DESC
+"""
+
+
+def _ultimo_triage(conn, finding_ids):
+    if not finding_ids:
+        return {}
+    return {f['id']: f for f in conn.execute(TRIAGE_SQL, (list(finding_ids), list(triage.ACCIONES.values())))}
+
+
+def _triage_de(evento):
+    """Lo que la API muestra del último triage: cuándo, quién (correo; None si fue el sistema o la plataforma), el
+    motivo, la fecha de revisión y la nota."""
+    if not evento:
+        return None
+    detalles = evento['details'] or {}
+    return {'action': evento['action'], 'at': evento['occurred_at'], 'by': evento['by_email'],
+            'reason': detalles.get('reason'), 'review_date': detalles.get('review_date'), 'note': detalles.get('note')}
+
+
+@router.get('/domains/{fqdn}/findings', summary='Hallazgos del dominio por KEV, EPSS y severidad (abiertos por omisión)')
+def domain_findings(fqdn: str, estado: Estado = Query(default='open', description="'open' (por omisión), "
+                                                      "'accepted_risk', 'false_positive', 'resolved' o 'all' (RC-133)"),
+                    session: Session = Depends(LEE_HALLAZGOS)):
     _domain_id(session, fqdn)
-    items = [_finding(f) for f in _query(session, FINDINGS_SQL, (fqdn,))]
+    estados = list(triage.ESTADOS) if estado == 'all' else [estado]
+    with transaction(session.org_id) as conn:
+        filas = conn.execute(FINDINGS_POR_ESTADO_SQL, (fqdn, estados)).fetchall()
+        eventos = _ultimo_triage(conn, [f['id'] for f in filas])
+    items = [{**_finding(f), 'triage': _triage_de(eventos.get(f['id']))} for f in filas]
     return {'domain': fqdn, 'items': items, 'total': len(items)}
+
+
+@router.post('/findings/{finding_id}/triage',
+             summary='Marca un hallazgo como falso positivo, riesgo aceptado o resuelto, o lo reabre (RC-133)')
+def triage_finding(request: Request, finding_id: str, payload: dict[str, object] = Body(...),
+                   session: Session = Depends(require_roles('analyst', 'admin'))):
+    try:
+        uuid.UUID(finding_id)
+    except ValueError:
+        raise HTTPException(404, 'Hallazgo no encontrado') from None
+    with transaction(session.org_id) as conn:
+        # El hallazgo y después el candado de pesos: el mismo orden que el orquestador (hallazgos, luego score).
+        hallazgo = conn.execute(
+            'SELECT f.id::text, f.status, f.domain_id::text, r.code AS rule_code FROM findings f '
+            'JOIN scoring_rules r ON r.id = f.rule_id WHERE f.id = %s FOR NO KEY UPDATE OF f', (finding_id,),
+        ).fetchone()
+        if not hallazgo or not in_scope(session, hallazgo['domain_id']):
+            raise HTTPException(404, 'Hallazgo no encontrado')
+        try:
+            cambio = triage.validar(payload, hallazgo['rule_code'])
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        anterior = hallazgo['status']
+        if cambio['status'] == anterior and anterior != 'accepted_risk':   # un riesgo aceptado puede cambiar de fecha
+            raise HTTPException(409, 'El hallazgo ya está en ese estado')
+        conn.execute(
+            "UPDATE findings SET status = %s, resolved_at = CASE WHEN %s = 'resolved' THEN now() END, "
+            'updated_at = now() WHERE id = %s', (cambio['status'], cambio['status'], finding_id))
+        audit(conn, session.org_id, triage.ACCIONES[cambio['status']], user_id=session.audit_user_id,
+              ip=client_ip(request), entity_type='finding', entity_id=finding_id, platform=session.audit_platform,
+              details=triage.detalles(anterior, cambio))
+        # Un falso positivo sale del score y uno que se reabre vuelve: se recalcula el del dominio con 'correction'.
+        recalculado = (anterior in motor.ESTADOS_PUNTUABLES) != (cambio['status'] in motor.ESTADOS_PUNTUABLES)
+        if recalculado:
+            configuracion.bloquear_pesos(conn, session.org_id)
+            juego = configuracion.juego_activo(conn, session.org_id)
+            if juego:
+                pesos = {k: float(v) for k, v in juego['category_weights'].items()}
+                try:
+                    recalculado = bool(configuracion.recalcular_scores(
+                        conn, session.org_id, juego['id'], pesos, dominio=hallazgo['domain_id'], motivo='correction'))
+                except ValueError as error:   # p. ej. un score ML sin severidades congeladas: no se guarda nada
+                    raise HTTPException(409, str(error)) from error
+            else:
+                recalculado = False
+    return {'id': finding_id, 'status': cambio['status'], 'previous_status': anterior, 'reason': cambio['reason'],
+            'review_date': cambio['review_date'], 'score_recalculated': recalculado}
+
+
+@router.get('/domains/{fqdn}/remediation',
+            summary='Tiempo medio de remediación y porcentaje de hallazgos cerrados del dominio (RC-133)')
+def domain_remediation(fqdn: str, session: Session = Depends(LEE_HALLAZGOS)):
+    domain_id = _domain_id(session, fqdn)
+    filas = _query(session, 'SELECT status, detected_at, resolved_at FROM findings WHERE domain_id = %s', (domain_id,))
+    return {'domain': fqdn, **triage.metricas(filas)}
 
 
 # ---------------------------------------------------------------- score e histórico
@@ -539,6 +650,8 @@ def _score_base(row, critical_open):
         'reason': row['reason'], 'partial_coverage': row['partial_coverage'], 'computed_at': row['computed_at'],
         'floor_message': motor.mensaje_piso(calc, critical_open),
         'model_version': row['model_version'], 'model_fallback_reason': row['model_fallback_reason'],
+        # Fuentes que la organización tenía apagadas en el escaneo del score (#117, RC-235): explican partial_coverage.
+        'disabled_sources': list((row['stats'] or {}).get('sources_disabled_by_org') or []),
     }, weights
 
 
@@ -581,7 +694,8 @@ def domain_score(fqdn: str, session: Session = Depends(session_or_api_key)):
                                        stats.get('sources_partial') or ())
     # Los códigos que el escaneo del score no revisó, con su fuente y su motivo, para que el portal los nombre (RC-229).
     huecos = cobertura.huecos(filas_corridas, stats.get('rules_without_coverage') or (),
-                              stats.get('sources_partial') or (), sin_llave=stats.get('rules_without_key') or ())
+                              stats.get('sources_partial') or (), sin_llave=stats.get('rules_without_key') or (),
+                              apagadas=stats.get('sources_disabled_by_org') or ())
     cortes = configuracion.cortes_de_fila(rows[-1])
     categories = [{'category': c, 'score': rows[-1]['category_scores'][c],
                    'band': criterio.banda(rows[-1]['category_scores'][c], cortes),
@@ -711,7 +825,10 @@ def export_findings(request: Request, fqdn: str, formato: str = Query(default='j
     domain_id = _dominio_autorizado(session, fqdn)
     with transaction(session.org_id) as conn:
         _carta_vigente(conn, domain_id)
-        items = [_finding(f) for f in conn.execute(FINDINGS_SQL, (fqdn,)).fetchall()]
+        filas = conn.execute(FINDINGS_SQL, (fqdn,)).fetchall()
+        # El JSON es igual a GET /findings, con el último triage de cada hallazgo (RC-133).
+        eventos = _ultimo_triage(conn, [f['id'] for f in filas])
+        items = [{**_finding(f), 'triage': _triage_de(eventos.get(f['id']))} for f in filas]
         if formato == 'json':
             respuesta = _descarga(_json({'domain': fqdn, 'items': items, 'total': len(items)}),
                                   'application/json; charset=utf-8', '%s-hallazgos.json' % fqdn)
@@ -931,12 +1048,26 @@ def _leer_contexto_plan(conn, session, domain_id):
         'ON t.code = r.code WHERE r.rule_set_id = %s',
         (rule_set_id,),
     ).fetchall()}
+    # El activo de cada hallazgo es para el plan por activo (RC-263): el motor y simular() no lo leen.
     hallazgos = conn.execute(
-        'SELECT f.id::text AS id, r.code AS rule_code, f.severity, f.status '
-        'FROM findings f JOIN scoring_rules r ON r.id = f.rule_id '
+        'SELECT f.id::text AS id, r.code AS rule_code, f.severity, f.status, f.asset_id::text AS asset_id, '
+        'a.asset_type, a.value AS asset_value, f.cve_id, c.epss_score AS epss, '
+        # KEV solo cuenta si el cargador de inteligencia ya revisó la CVE (RC-127), como en FINDINGS_SQL
+        '(c.intel_updated_at IS NOT NULL AND c.in_kev) AS in_kev '
+        'FROM findings f JOIN scoring_rules r ON r.id = f.rule_id JOIN assets a ON a.id = f.asset_id '
+        'LEFT JOIN cves c ON c.cve_id = f.cve_id '
         'WHERE f.domain_id = %s AND f.status = ANY(%s) ORDER BY f.id',
         (domain_id, list(motor.ESTADOS_PUNTUABLES)),
     ).fetchall()
+    # Un riesgo aceptado sale del plan hasta su fecha de revisión; ese día vuelve como abierto (RC-133). El score no
+    # cambia: los dos estados cuentan igual en el motor.
+    aceptados = [h['id'] for h in hallazgos if h['status'] == 'accepted_risk']
+    if aceptados:
+        eventos = _ultimo_triage(conn, aceptados)
+        for h in hallazgos:
+            if h['status'] == 'accepted_risk' and triage.revision_vencida(
+                    'accepted_risk', ((eventos.get(h['id']) or {}).get('details') or {}).get('review_date')):
+                h['status'] = 'open'
     severidades = None
     if method == 'ml' and score:
         severidades = {r['finding_id']: r['severity'] for r in conn.execute(
@@ -955,7 +1086,21 @@ def _leer_contexto_plan(conn, session, domain_id):
     return domain_id, reglas, pesos, hallazgos, method, severidades, parcial, guardado, cortes
 
 
-def _plan_data(session, fqdn, descargar=None):
+Agrupar = Literal['regla', 'activo']
+AGRUPAR = Query(default='regla', description="'regla' (por omisión) o 'activo': una acción por activo, sea dominio, "
+                                            "subdominio, IP, servicio u otro (RC-263). 'activo' es solo para analyst, "
+                                            "admin y llaves de API, como los hallazgos.")
+
+
+def _puede_agrupar(session, agrupar):
+    """Por activo el plan dice qué reglas tiene cada activo (por ejemplo el correo de un empleado con
+    email_in_public_commits), lo mismo que GET /findings, así que pide sus roles (RC-280): el gerente se queda con el
+    plan por regla."""
+    if agrupar == 'activo' and session.role != ROL_LLAVE and session.role not in ROLES_HALLAZGOS:
+        raise HTTPException(403, SIN_PERMISO)
+
+
+def _plan_data(session, fqdn, descargar=None, agrupar='regla'):
     """El plan de acción. Con `descargar(conn, data, domain_id)` devuelve lo que esa función arme dentro de la
     transacción que leyó los datos, como en _comparacion()."""
     domain_id = _domain_id(session, fqdn)
@@ -966,15 +1111,16 @@ def _plan_data(session, fqdn, descargar=None):
             conn, session, domain_id)
         try:
             data = plan_accion.construir_plan(fqdn, hallazgos, reglas, pesos, method, severidades, parcial, guardado,
-                                              cortes)
+                                              cortes, agrupar)
         except ValueError as e:
             raise HTTPException(409, str(e)) from e
         return descargar(conn, data, domain_id) if descargar else data
 
 
 @router.get('/domains/{fqdn}/action-plan', summary='Plan de acción con el impacto estimado por acción')
-def action_plan(fqdn: str, session: Session = Depends(session_or_api_key)):
-    return _plan_data(session, fqdn)
+def action_plan(fqdn: str, agrupar: Agrupar = AGRUPAR, session: Session = Depends(session_or_api_key)):
+    _puede_agrupar(session, agrupar)
+    return _plan_data(session, fqdn, agrupar=agrupar)
 
 
 @router.post('/domains/{fqdn}/action-plan/simulate', summary='Simula una o varias acciones sin guardar cambios')
@@ -995,9 +1141,10 @@ def simulate_action_plan(fqdn: str, action_ids: list[str] = Body(embed=True),
 
 
 @router.get('/domains/{fqdn}/action-plan/export', summary='Descarga el plan de acción en CSV o JSON')
-def export_action_plan(request: Request, fqdn: str, formato: str = Query(default='json'),
+def export_action_plan(request: Request, fqdn: str, formato: str = Query(default='json'), agrupar: Agrupar = AGRUPAR,
                        session: Session = Depends(session_or_api_key)):
     formato = _formato(formato)
+    _puede_agrupar(session, agrupar)
     _dominio_autorizado(session, fqdn)  # 404 de otra empresa y 403 sin carta vigente, antes de leer el plan (RC-307)
 
     def descargar(conn, data, domain_id):
@@ -1009,7 +1156,7 @@ def export_action_plan(request: Request, fqdn: str, formato: str = Query(default
         _registrar_descarga(conn, session, request, 'action_plan', formato, domain_id, len(data['actions']))
         return respuesta
 
-    return _plan_data(session, fqdn, descargar)
+    return _plan_data(session, fqdn, descargar, agrupar)
 
 
 # ---------------------------------------------------------------- salida a SIEM (#98, RC-212)
@@ -1464,4 +1611,5 @@ def scans(domain: str | None = Query(default=None, min_length=1, max_length=253,
         ''' + filtro + ' ORDER BY s.queued_at DESC, s.id DESC LIMIT %(limit)s OFFSET %(offset)s', params).fetchall()
     for row in rows:
         row['stats'] = orquestador.stats_publicas(row['stats'])  # sin el costo interno (RC-87)
+        orquestador.fuentes_publicas(row['sources'])  # el error, solo si es un motivo fijo (RC-300)
     return {'items': rows, 'total': total, 'limit': limit, 'offset': offset}
