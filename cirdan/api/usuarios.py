@@ -80,7 +80,7 @@ def update_user(user_id: str, request: Request, payload: dict[str, object] = Bod
         # ninguno.
         admins = [f['id'] for f in conn.execute(
             "SELECT id::text FROM users WHERE role = 'admin' AND is_active ORDER BY id FOR UPDATE").fetchall()]
-        objetivo = conn.execute('SELECT id::text, role, is_active FROM users WHERE id = %s FOR UPDATE',
+        objetivo = conn.execute('SELECT id::text, role, is_active, cancelled_at FROM users WHERE id = %s FOR UPDATE',
                                 (user_id,)).fetchone()
         if not objetivo:
             raise HTTPException(404, NO_ENCONTRADO)

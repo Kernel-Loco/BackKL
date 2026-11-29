@@ -40,7 +40,7 @@ class UsuariosAdmin(unittest.TestCase):
         self.addCleanup(postgres,
                         "BEGIN; SET LOCAL session_replication_role = replica; "
                         "UPDATE users SET role = CASE id WHEN '{a}' THEN 'admin' WHEN '{m}' THEN 'manager' "
-                        "ELSE 'analyst' END, is_active = true WHERE id IN ('{a}', '{m}', '{j}'); "
+                        "ELSE 'analyst' END, is_active = true, cancelled_at = NULL WHERE id IN ('{a}', '{m}', '{j}'); "
                         "DELETE FROM api_keys WHERE key_prefix = '{p}'; "
                         "DELETE FROM audit_log WHERE organization_id = '{o}' AND chain_seq > {s}; COMMIT;"
                         .format(a=ALEX_ID, m=MAYA_ID, j=JORDAN_ID, p=PREFIJO, o=ACME, s=self.seq))
@@ -150,6 +150,24 @@ class UsuariosAdmin(unittest.TestCase):
                 self.assertEqual(sesion.login(correo).get('/api/v1/domains')[0], 200)
         # Las demás sesiones siguen como estaban.
         self.assertEqual(self.alex.get(USUARIOS)[0], 200)
+
+    def test_7_una_cuenta_cancelada_no_se_reactiva_desde_la_api(self):
+        # RC-99 (hallazgos 0 y 8): `fin_servicio cancelar-usuario` deja is_active=false y cancelled_at; el Admin no la
+        # reactiva (409) y la cuenta sigue inactiva, sin evento en la bitácora.
+        postgres("BEGIN; SET LOCAL session_replication_role = replica; UPDATE users SET is_active = false, "
+                 "cancelled_at = now() WHERE id = '%s'; COMMIT;" % JORDAN_ID)
+        code, body = self.alex.request('PATCH', '%s/%s' % (USUARIOS, JORDAN_ID),
+                                       {'is_active': True, 'reason': 'Intento de reactivar'})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(scalar("SELECT is_active || ',' || (cancelled_at IS NOT NULL) FROM users WHERE id = '%s';"
+                                % JORDAN_ID, user='postgres'), 'false,true')
+        self.assertEqual(int(scalar("SELECT count(*) FROM audit_log WHERE organization_id = '%s' AND chain_seq > %d "
+                                    "AND action = 'user.reactivated';" % (ACME, self.seq), user='postgres')), 0)
+        # Una baja normal (sin cancelar) se sigue reactivando.
+        postgres("UPDATE users SET cancelled_at = NULL WHERE id = '%s';" % JORDAN_ID)
+        code, body = self.alex.request('PATCH', '%s/%s' % (USUARIOS, JORDAN_ID),
+                                       {'is_active': True, 'reason': 'Regresa al equipo'})
+        self.assertEqual((code, body['is_active']), (200, True), body)
 
 
 if __name__ == '__main__':
