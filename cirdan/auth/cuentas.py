@@ -8,6 +8,8 @@ Reglas (control 5.18 de docs/politica_seguridad_privacidad.md):
 - Un Admin no puede quitarse su rol ni desactivarse a sí mismo.
 - No se puede quitar el rol ni desactivar al último Admin activo de la empresa.
 - El rol `operator` (integrador, migración 033) no se da ni se quita aquí: lo pone el equipo como postgres.
+- Una cuenta cancelada (`users.cancelled_at`, RC-258) no se reactiva: la cancelación es un derecho de la persona y la
+  retención anonimiza esas cuentas a los 12 meses. Para volver, se crea una cuenta nueva.
 - Cada cambio lleva un motivo, que queda en la bitácora con quién, a quién y qué.
 """
 ROLES = ('analyst', 'manager', 'admin')
@@ -32,7 +34,7 @@ def motivo_valido(motivo):
 
 
 def validar_cambio(actor_id, objetivo, rol=None, activo=None, admins_activos=()):
-    """Revisa el cambio pedido sobre `objetivo` ({id, role, is_active}) y devuelve lo que cambia de verdad.
+    """Revisa el cambio pedido sobre `objetivo` ({id, role, is_active, cancelled_at}) y devuelve lo que cambia de verdad.
 
     `admins_activos`: ids de los Admin activos de la empresa, leídos con FOR UPDATE por quien llama.
     Devuelve {'role': nuevo o None, 'is_active': nuevo o None}; los dos en None si no cambia nada.
@@ -45,6 +47,8 @@ def validar_cambio(actor_id, objetivo, rol=None, activo=None, admins_activos=())
         raise CambioInvalido('is_active debe ser true o false.', 422)
     if objetivo['role'] not in ROLES:
         raise CambioInvalido('El rol de un integrador (operator) no se cambia desde aquí.')
+    if activo is True and objetivo.get('cancelled_at') is not None:
+        raise CambioInvalido('La cuenta está cancelada y no se puede reactivar. Crea una cuenta nueva.')
     nuevo_rol = rol if rol is not None and rol != objetivo['role'] else None
     nuevo_activo = activo if activo is not None and activo != objetivo['is_active'] else None
     if str(objetivo['id']) == str(actor_id) and (nuevo_rol is not None or nuevo_activo is False):

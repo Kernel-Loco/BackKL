@@ -62,6 +62,20 @@ class ValidarCambio(unittest.TestCase):
                 cuentas.validar_cambio(ALEX, cuenta(JORDAN), admins_activos=[ALEX], **kwargs)
             self.assertEqual(error.exception.codigo, 422)
 
+    def test_7_una_cuenta_cancelada_no_se_reactiva(self):
+        # RC-99 (hallazgos 0 y 8): la cancelación es un derecho; reactivar la cuenta la deshacía y la retención luego
+        # anonimizaba una cuenta activa.
+        cancelada = dict(cuenta(JORDAN, activo=False), cancelled_at='2026-11-01')
+        with self.assertRaisesRegex(cuentas.CambioInvalido, 'cancelada') as error:
+            cuentas.validar_cambio(ALEX, cancelada, activo=True, admins_activos=[ALEX])
+        self.assertEqual(error.exception.codigo, 409)
+        # Pedir que siga inactiva no cambia nada y una cuenta sin cancelar sí se reactiva.
+        self.assertEqual(cuentas.validar_cambio(ALEX, cancelada, activo=False, admins_activos=[ALEX]),
+                         {'role': None, 'is_active': None})
+        normal = dict(cuenta(JORDAN, activo=False), cancelled_at=None)
+        self.assertEqual(cuentas.validar_cambio(ALEX, normal, activo=True, admins_activos=[ALEX]),
+                         {'role': None, 'is_active': True})
+
 
 class Motivo(unittest.TestCase):
 
