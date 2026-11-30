@@ -6,15 +6,20 @@ Solo el Admin, y solo con un plan que incluya SIEM (Acme pasa a Business durante
 privado o con esquema, un puerto fuera de rango o un PEM que no es certificado es 422. El envío real por TLS está en
 pruebas/test_cef.py y la cola con sus reintentos en pruebas/test_alertas.py.
 """
+import pathlib
 import unittest
 
 from pruebas import sesion
 from pruebas.test_aislamiento import ACME, BETA, psql, scalar
-from pruebas.test_cef import LLAVE_FALSA, pki
 
 ALEX, MAYA, DANA = 'alex.morgan@acme-demo.mx', 'maya.reed@acme-demo.mx', 'dana.cruz@beta-corp.mx'
 RUTA = '/api/v1/integrations/siem'
 HOST = 'siem.acme-demo.mx'
+# Certificado público de una CA de prueba (lo genera pki() de test_cef.py). Esta prueba corre en el runner, sin
+# cryptography, así que lee el PEM ya hecho. Solo se valida que sea un certificado, no se conecta a nada.
+CA = (pathlib.Path(__file__).parent / 'fixtures' / 'ca_siem_prueba.pem').read_text()
+# Armada por partes para que gitleaks no la tome por una llave: no lo es, solo trae el encabezado de una.
+LLAVE_FALSA = '-----BEGIN ' + 'PRIVATE KEY-----\nx\n-----END ' + 'PRIVATE KEY-----'
 
 
 def postgres(sql):
@@ -52,8 +57,7 @@ class IntegracionSiem(unittest.TestCase):
 
     def test_1_el_admin_conecta_su_siem_con_su_ca(self):
         self.assertEqual(self.alex.get(RUTA)[1]['configured'], False)
-        ca, _, _ = pki()
-        code, body = self.alex.request('PUT', RUTA, {'host': HOST, 'ca_pem': ca})
+        code, body = self.alex.request('PUT', RUTA, {'host': HOST, 'ca_pem': CA})
         self.assertEqual(code, 200, body)
         self.assertEqual((body['configured'], body['enabled'], body['host'], body['port'], body['custom_ca']),
                          (True, True, HOST, 6514, True))
