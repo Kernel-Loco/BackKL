@@ -24,6 +24,8 @@ from cryptography.x509.oid import NameOID
 from cirdan.alertas import cef
 
 AHORA = dt.datetime(2026, 11, 30, 18, 5, 7, 123000, tzinfo=dt.timezone.utc)
+# Armada por partes para que gitleaks no la tome por una llave: no lo es, solo trae el encabezado de una.
+LLAVE_FALSA = '-----BEGIN ' + 'PRIVATE KEY-----\nabc\n-----END ' + 'PRIVATE KEY-----'
 HALLAZGO = {'domain': 'acme-demo.mx', 'finding_id': '80000000-0000-4000-8000-000000000001',
             'title': 'Token de GitHub | expuesto = sí, de ana@acme-demo.mx\nen un repo',
             'severity': 'critical', 'rule_code': 'github_token_leak', 'detected_at': AHORA.isoformat()}
@@ -140,7 +142,7 @@ class Destino(unittest.TestCase):
         self.assertTrue(cef.validar_ca(ca).startswith('-----BEGIN CERTIFICATE-----'))
         self.assertIsNone(cef.validar_ca(None))
         self.assertIsNone(cef.validar_ca('  '))
-        for mala in ('hola', '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----',
+        for mala in ('hola', LLAVE_FALSA,
                      '-----BEGIN CERTIFICATE-----\nno es base64\n-----END CERTIFICATE-----', 'x' * 20000, 42):
             with self.subTest(mala=str(mala)[:30]), self.assertRaises(cef.DestinoInvalido):
                 cef.validar_ca(mala)

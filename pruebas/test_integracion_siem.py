@@ -10,7 +10,7 @@ import unittest
 
 from pruebas import sesion
 from pruebas.test_aislamiento import ACME, BETA, psql, scalar
-from pruebas.test_cef import pki
+from pruebas.test_cef import LLAVE_FALSA, pki
 
 ALEX, MAYA, DANA = 'alex.morgan@acme-demo.mx', 'maya.reed@acme-demo.mx', 'dana.cruz@beta-corp.mx'
 RUTA = '/api/v1/integrations/siem'
@@ -77,7 +77,7 @@ class IntegracionSiem(unittest.TestCase):
     def test_2_destino_invalido_es_422_y_solo_el_admin_entra(self):
         for cuerpo in ({'host': '10.0.0.5'}, {'host': 'https://siem.acme-demo.mx'}, {'host': 'localhost'},
                        {'host': '169.254.169.254'}, {'host': HOST, 'port': 0}, {'host': HOST, 'port': '6514'},
-                       {'host': HOST, 'ca_pem': '-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----'},
+                       {'host': HOST, 'ca_pem': LLAVE_FALSA},
                        {'host': HOST, 'canal': 'x'}, {}):
             with self.subTest(cuerpo=cuerpo):
                 self.assertEqual(self.alex.request('PUT', RUTA, cuerpo)[0], 422)
