@@ -1086,8 +1086,11 @@ class UnSoloProveedor(unittest.TestCase):
         self.assertEqual(huella, [h.huella for h in otro.hallazgos if h.codigo == 'dns_single_provider'])
         self.assertEqual(len(huella), 1)
 
-    def test_8_la_grabacion_de_olmardo_da_el_hallazgo_sin_red(self):
-        res = registros_dns.recolectar('olmardo.com', registros_dns.crear_cliente('reproducir', 'olmardo.com'), AHORA)
+    def test_8_una_grabacion_de_olmardo_da_el_hallazgo_sin_red(self):
+        # Las grabaciones reales están en .gitignore: se graba la zona simulada de olmardo.com en una carpeta temporal.
+        with tempfile.TemporaryDirectory() as d:
+            grabar(d, zona_olmardo(), 'olmardo.com')
+            res, _ = reproducir(d, 'olmardo.com')
         self.assertEqual((res.estado, res.consultas, codigos_de(res)), ('succeeded', 0, ['dmarc_missing', 'dns_single_provider']))
 
 

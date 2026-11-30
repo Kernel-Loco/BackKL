@@ -1463,8 +1463,13 @@ class Higiene(unittest.TestCase):
         self.assertEqual(sorted(h.huella for h in uno.hallazgos), sorted(h.huella for h in otro.hallazgos))
         self.assertEqual(len({h.huella for h in uno.hallazgos}), 2)
 
-    def test_9_la_grabacion_de_olmardo_da_dnssec_missing_sin_red(self):
-        res = recolectar(SinRed(), modo='reproducir')
+    def test_9_una_grabacion_sin_dnssec_da_dnssec_missing_sin_red(self):
+        # Las grabaciones reales están en .gitignore: se graba una respuesta como la de olmardo.com en una carpeta temporal.
+        with tempfile.TemporaryDirectory() as d:
+            carpeta = Path(d)
+            recolectar(HttpSimulado(dominios={DOMINIO: respuesta(secureDNS={'delegationSigned': False})}),
+                       modo='grabar', carpeta=carpeta, nueva=True)
+            res = recolectar(SinRed(), modo='reproducir', carpeta=carpeta)
         self.assertEqual((res.estado, res.consultas, self.codigos(res), res.sin_cobertura),
                          ('succeeded', 0, ['dnssec_missing'], []))
 
