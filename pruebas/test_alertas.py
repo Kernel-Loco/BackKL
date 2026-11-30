@@ -1,4 +1,4 @@
-"""Outbox y entrega de alertas a Teams (#65, RC-114) contra la base, dentro del contenedor de la API.
+"""Outbox y entrega de alertas a Teams (#65, RC-114) y al SIEM por CEF (#88, RC-124) contra la base, dentro del contenedor de la API.
 
     docker compose run --rm -e CIRDAN_TEST_DB_ISOLATED=true -v "$PWD/pruebas:/app/pruebas:ro" api \
         python -m unittest -v pruebas/test_alertas.py
@@ -14,7 +14,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from cirdan.alertas import outbox, tarjeta
+from cirdan.alertas import cef, outbox, tarjeta
 from cirdan.db import DSN
 from pruebas.pila import exigir_desechable
 
@@ -23,6 +23,14 @@ DOMINIO = '40000000-0000-4000-8000-000000000001'      # acme-demo.mx
 CRITICO = '80000000-0000-4000-8000-000000000001'      # brecha crítica abierta de la semilla
 URL = ('https://prod-12.westus.logic.azure.com/workflows/abc/triggers/manual/paths/invoke?api-version=1'
        '&sig=CIRDAN_FAKE_firma')
+
+
+def siem(conn, encendida=True):
+    id_ = str(uuid.uuid4())
+    conn.execute("INSERT INTO integrations (id, organization_id, kind, name, endpoint, config, enabled) "
+                 "VALUES (%s, %s, 'siem_cef', 'SIEM (CEF)', 'siem.acme-demo.mx', %s, %s)",
+                 (id_, ACME, Jsonb({'puerto': 6514}), encendida))
+    return id_
 
 
 def integracion(conn, url=URL, encendida=True):
@@ -140,6 +148,64 @@ class Alertas(unittest.TestCase):
         self.assertIsNone(outbox.encolar_score(self.conn, ACME, DOMINIO, ultimo['id'], anterior))
         self.conn.execute('UPDATE organizations SET alert_score_threshold = %s WHERE id = %s', (anterior, ACME))
         self.assertIsNone(outbox.encolar_score(self.conn, ACME, DOMINIO, ultimo['id'], 95))
+
+
+    def enviar_siem(self, error=None):
+        def envio(integracion_, alerta_id, evento, severidad, payload):
+            self.al_siem.append((integracion_['endpoint'], integracion_['config'],
+                                 cef.syslog(cef.evento(evento, payload, alerta_id, severidad), evento, severidad)))
+            if error:
+                raise error
+        self.al_siem = []
+        return envio
+
+    def test_6_la_misma_alerta_sale_a_teams_y_al_siem_por_cef(self):
+        teams, cef_ = integracion(self.conn), siem(self.conn)
+        siem(self.conn, encendida=False)
+        alerta = outbox.encolar_hallazgos(self.conn, ACME, DOMINIO, {CRITICO})[0]
+        entregas = {f['integration_id'] for f in self.conn.execute(
+            'SELECT integration_id::text FROM deliveries WHERE alert_id = %s', (alerta,)).fetchall()}
+        self.assertEqual(entregas, {teams, cef_})   # la apagada no recibe
+        self.assertEqual(outbox.despachar(ACME, self.enviar(202), conn=self.conn, enviar_siem=self.enviar_siem()), 2)
+        self.assertEqual(len(self.enviados), 1)
+        ((host, ajustes, mensaje),) = self.al_siem
+        self.assertEqual((host, ajustes), ('siem.acme-demo.mx', {'puerto': 6514}))
+        self.assertIn(b'CEF:0|LowTide|LowTide|', mensaje)
+        self.assertIn(('externalId=%s' % alerta).encode(), mensaje)
+        self.assertIn(b'|10|', mensaje)   # crítica
+        fila = self.uno('SELECT status, attempt, response_status, latency_ms FROM deliveries '
+                        'WHERE alert_id = %s AND integration_id = %s', alerta, cef_)
+        self.assertEqual((fila['status'], fila['attempt'], fila['response_status']), ('delivered', 1, None))
+        self.assertLess(fila['latency_ms'], 60000)
+
+    def test_7_un_siem_que_no_responde_reintenta_y_registra_por_que(self):
+        cef_ = siem(self.conn)
+        alerta = outbox.encolar_hallazgos(self.conn, ACME, DOMINIO, {CRITICO})[0]
+        envio = self.enviar_siem(ConnectionRefusedError())
+        for intento in range(1, tarjeta.MAX_INTENTOS + 1):
+            self.assertEqual(outbox.despachar(ACME, conn=self.conn, enviar_siem=envio), 1)
+            fila = self.uno('SELECT status, attempt, last_error FROM deliveries WHERE integration_id = %s', cef_)
+            self.assertEqual((fila['attempt'], fila['last_error']), (intento, 'el SIEM rechazó la conexión'))
+            self.assertEqual(fila['status'], 'retrying' if intento < tarjeta.MAX_INTENTOS else 'dead')
+            self.conn.execute("UPDATE deliveries SET next_attempt_at = now() - interval '1 second' "
+                              "WHERE alert_id = %s AND status = 'retrying'", (alerta,))
+        self.assertEqual(len(self.al_siem), tarjeta.MAX_INTENTOS)
+
+    def test_8_el_score_sobre_el_umbral_tambien_llega_al_siem(self):
+        siem(self.conn)
+        ultimo = self.uno('SELECT id::text FROM domain_scores WHERE domain_id = %s ORDER BY computed_at DESC LIMIT 1',
+                          DOMINIO)['id']
+        anterior = self.uno('SELECT score FROM domain_scores WHERE domain_id = %s AND id <> %s '
+                            'ORDER BY computed_at DESC LIMIT 1', DOMINIO, ultimo)['score']
+        self.conn.execute('UPDATE organizations SET alert_score_threshold = %s WHERE id = %s', (anterior + 1, ACME))
+        alerta = outbox.encolar_score(self.conn, ACME, DOMINIO, ultimo, 95)
+        self.assertIsNotNone(alerta)
+        # El score de la semilla es de hace meses: su latency_ms no cabría en un integer. En vivo es del mismo escaneo.
+        self.conn.execute('UPDATE deliveries SET detected_at = now() WHERE alert_id = %s', (alerta,))
+        outbox.despachar(ACME, conn=self.conn, enviar_siem=self.enviar_siem())
+        ((_, _, mensaje),) = self.al_siem
+        self.assertIn(b'|score.above_threshold|', mensaje)
+        self.assertIn(b'cn1=95', mensaje)
 
 
 if __name__ == '__main__':

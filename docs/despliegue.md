@@ -450,6 +450,14 @@ Un hallazgo crítico nuevo o un score que pasa el umbral llega como tarjeta al c
 
 **Guion para el ensayo final (#54, S16):** con el canal conectado, escanear olmardo.com. El token falso del repo de GitHub (fila 8 de `docs/hallazgos_esperados.md`) es crítico: si el escaneo lo abre o lo reabre, la tarjeta llega al canal. Mostrar `latency_ms` con `SELECT status, attempt, latency_ms FROM deliveries ORDER BY created_at DESC LIMIT 3` como postgres. Si el hallazgo ya estaba abierto, se reabre marcándolo como resuelto en Hallazgos (RC-133) antes de escanear.
 
+## Alertas al SIEM por CEF (RC-124)
+
+Las mismas alertas de Teams salen como eventos CEF por syslog sobre TLS a un SIEM de la empresa (Wazuh, QRadar, ArcSight o Sentinel con su recolector de syslog). No hay servicio aparte: el mismo despacho de alertas manda los eventos y reintenta igual. No se necesita ninguna variable nueva en la VM.
+
+1. En el SIEM, un receptor de syslog sobre TLS (puerto 6514) con un certificado para su nombre. Wazuh no recibe syslog con TLS directo: delante va rsyslog con `imtcp` y TLS (`StreamDriver.Name="gtls"`, `StreamDriver.Mode="1"`), que reenvía al syslog de Wazuh.
+2. Como Admin de una empresa con plan Business o Enterprise, `PUT /api/v1/integrations/siem` con `{"host": "<nombre del SIEM>", "port": 6514}` y, si el certificado es de una CA propia, `"ca_pem": "<PEM de la CA>"`. Luego `POST /api/v1/integrations/siem/test`: el evento de prueba debe aparecer en el SIEM.
+3. `SIEM_CEF_REDES_PRIVADAS=true` solo va en el compose de pruebas, para un SIEM de laboratorio en la misma red. En la VM nunca: deja que la API se conecte a IP privadas.
+
 ## Plan B
 
 En una PC del equipo, la misma pila con un túnel propio (otro `TUNNEL_TOKEN`). Para pasar el tráfico se cambia en Cloudflare el destino de `lowtidesec.com` y `www.lowtidesec.com` al túnel del plan B. Al probarlo se anotan la fecha, los pasos y los minutos hasta que respondió lowtidesec.com (comentario 10383 de RC-91).

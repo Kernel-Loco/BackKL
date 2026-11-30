@@ -108,6 +108,19 @@ Solo el Admin, con la sesión del portal. La URL del flujo lleva su firma (`sig`
 
 Qué llega al canal: una tarjeta adaptable por cada hallazgo crítico que un escaneo abre o reabre (`finding.created`) y cuando el score de un dominio llega al umbral de la empresa y el anterior estaba abajo (`score.above_threshold`). La alerta y su entrega se guardan en la misma transacción que el hallazgo o el score (outbox), y cada intento queda en `deliveries` con `latency_ms`. La tarjeta no lleva correos: se cambian por `[correo]`.
 
+## Alertas al SIEM por CEF (#88, RC-124)
+
+Solo el Admin, con la sesión del portal, y solo con un plan que incluya API y SIEM (`plans.api_and_siem`: Business y Enterprise). Las mismas alertas de Teams (`finding.created` y `score.above_threshold`) salen también como un evento CEF por syslog sobre TLS (RFC 5424 con el marco de conteo de octetos de RFC 5425).
+
+| Método y ruta | Qué hace |
+|---|---|
+| `GET /api/v1/integrations/siem` | `configured`, `enabled`, `host`, `port`, `custom_ca`, `updated_at` y `last_delivery` (`status`, `attempt`, `latency_ms`, `delivered_at`, `last_error`) |
+| `PUT /api/v1/integrations/siem` | Recibe `host` (nombre DNS o IP pública, sin esquema, usuario ni puerto), `port` opcional (6514 por omisión), `ca_pem` opcional (el certificado de la CA del SIEM en PEM, nunca una llave) y `enabled` opcional. Crea la integración o reemplaza la que hay. 422 con un host privado o mal formado, un puerto fuera de 1-65535 o un PEM que no es certificado. 403 si el plan no incluye SIEM. Evento `integration.siem_set` con host, puerto y si trae CA |
+| `DELETE /api/v1/integrations/siem` | La apaga. 204, o 404 si no hay. Evento `integration.siem_removed` |
+| `POST /api/v1/integrations/siem/test` | Manda un evento CEF de prueba y responde `delivered` y, si falló, `error` |
+
+El evento: `CEF:0|LowTide|LowTide|<versión>|<código de la regla o tipo de alerta>|<título>|<severidad 0-10>|` con `cat` (tipo de alerta), `dhost` (dominio), `externalId` (id de la alerta), `rt` (momento en ms), `cs1` findingId y `cs2` ruleCode en un hallazgo, y `cn1` score, `cn2` threshold y `cn3` previousScore en el score. Severidad: crítica 10, alta 8, media 5, baja 3. El título no lleva correos. La conexión verifica el certificado del SIEM contra su nombre (con la CA de la empresa si dio una), pide TLS 1.2 o más y nunca va a una IP privada, de loopback ni de enlace local. Cada intento queda en `deliveries` con los mismos reintentos de Teams (10 s, 1 min, 5 min y 30 min; al quinto fallo `dead`).
+
 ## Bitácora (#86, RC-130)
 
 La bitácora de la empresa (`audit_log`) y la verificación de su cadena de hashes. Las lee la pantalla de bitácora del portal (#86b, RC-174). Solo el Administrador, con su sesión: el Gerente y el Analista reciben 403, sin sesión responde 401 y una llave de API no entra (401). Un superadmin que trabaja en otra empresa entra como Admin de esa empresa y ve la de esa empresa. Las dos respuestas van con `Cache-Control: no-store`.

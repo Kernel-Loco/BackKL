@@ -12,7 +12,10 @@
    entregar, `delivered_at`, del que la base saca `latency_ms` (meta: menos de 60 s). Reintenta a los 10 s, 1 min,
    5 min y 30 min; al quinto fallo queda `dead`. El orquestador la lanza en un hilo al cerrar el escaneo, con la
    empresa ya conocida, sin saltar RLS. `python -m cirdan.alertas <empresa>` reintenta a mano.
-3. **La URL del flujo** lleva su firma: va cifrada con AES-256-GCM en `integrations.secret_enc` con
+3. **SIEM por CEF (#88, RC-124).** Cada integración `siem_cef` encendida también recibe su fila en `deliveries` por
+   alerta. Se entrega como un evento CEF por syslog sobre TLS (cef.py), con los mismos reintentos. `response_status`
+   queda vacío: syslog no responde con un código.
+4. **La URL del flujo** lleva su firma: va cifrada con AES-256-GCM en `integrations.secret_enc` con
    SOURCE_KEYS_ENCRYPTION_KEY (la misma llave que cifra las de las fuentes, RC-54) y el id de la integración como dato
    asociado. En `endpoint` solo va el host. Nunca se escribe en un log, la bitácora ni una respuesta.
 """
@@ -29,7 +32,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from psycopg.types.json import Jsonb
 
-from cirdan.alertas import tarjeta
+from cirdan.alertas import cef, tarjeta
 from cirdan.config import config
 from cirdan.recolectores import llaves
 from cirdan.score import criterio
@@ -41,8 +44,8 @@ AAD = 'integrations.secret_enc:%s'
 FORMATO = 'teams'
 LOTE = 20
 TIEMPO = 10   # segundos por intento de entrega
-INTEGRACIONES_SQL = ("SELECT id FROM integrations WHERE kind = 'webhook' AND enabled AND secret_enc IS NOT NULL "
-                     "AND config->>'formato' = %s")
+INTEGRACIONES_SQL = ("SELECT id FROM integrations WHERE enabled AND ((kind = 'webhook' AND secret_enc IS NOT NULL "
+                     "AND config->>'formato' = %s) OR kind = 'siem_cef')")
 
 
 class UrlIlegible(Exception):
@@ -69,7 +72,7 @@ def descifrar_url(integracion_id, blob):
 # ------------------------------------------------------------------ outbox (en la transacción de quien llama)
 
 def _encolar(conn, org, alerta_id, detectada):
-    """Una entrega pendiente por integración de Teams encendida. Devuelve cuántas."""
+    """Una entrega pendiente por integración encendida (Teams y SIEM por CEF). Devuelve cuántas."""
     integraciones = [f['id'] for f in conn.execute(INTEGRACIONES_SQL, (FORMATO,)).fetchall()]
     for integracion in integraciones:
         conn.execute(
@@ -154,7 +157,8 @@ def _portal():
 
 
 PENDIENTES_SQL = '''
-SELECT d.id::text, d.attempt, d.integration_id::text, i.secret_enc, a.event_type, a.payload
+SELECT d.id::text, d.attempt, d.integration_id::text, i.kind, i.endpoint, i.config, i.secret_enc,
+       a.id::text AS alert_id, a.event_type, a.severity, a.payload
   FROM deliveries d JOIN alerts a ON a.id = d.alert_id JOIN integrations i ON i.id = d.integration_id
  WHERE d.status IN ('pending', 'retrying') AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= now())
    AND i.enabled
@@ -164,12 +168,40 @@ SELECT d.id::text, d.attempt, d.integration_id::text, i.secret_enc, a.event_type
 '''
 
 
-def _entregar_una(conn, enviar, portal):
+def enviar_cef(integracion, alerta_id, evento, severidad, payload):
+    """Manda una alerta al SIEM de la integración `siem_cef` (`endpoint` es el host, el puerto y la CA van en config)."""
+    ajustes = integracion['config'] or {}
+    mensaje = cef.syslog(cef.evento(evento, payload, alerta_id, severidad), evento, severidad)
+    return cef.enviar(integracion['endpoint'], int(ajustes.get('puerto') or cef.PUERTO), [mensaje],
+                      ajustes.get('ca_pem'))
+
+
+def _intentar_cef(d, enviar_siem):
+    """None si se entregó o el texto del error."""
+    try:
+        enviar_siem(d, d['alert_id'], d['event_type'], d['severity'], d['payload'] or {})
+    except (OSError, ValueError) as e:
+        return cef.describir_error(e)
+    return None
+
+
+def _entregar_una(conn, enviar, portal, enviar_siem=enviar_cef):
     """Toma una entrega vencida (con candado, otro despachador la salta) y la intenta. False si no había."""
     d = conn.execute(PENDIENTES_SQL).fetchone()
     if not d:
         return False
     intento = d['attempt'] + 1
+    codigo, error = None, None
+    if d['kind'] == 'siem_cef':
+        error = _intentar_cef(d, enviar_siem)
+    else:
+        codigo, error = _intentar_teams(d, enviar, portal)
+    _registrar(conn, d, intento, codigo, error)
+    return True
+
+
+def _intentar_teams(d, enviar, portal):
+    """(código HTTP, None si se entregó o el texto del error)."""
     codigo, error = None, None
     try:
         url = descifrar_url(d['integration_id'], d['secret_enc'])
@@ -180,6 +212,10 @@ def _entregar_una(conn, enviar, portal):
         error = str(e)
     except (urllib.error.URLError, OSError, ValueError) as e:
         error = 'sin respuesta del flujo de Teams (%s)' % type(e).__name__
+    return codigo, error
+
+
+def _registrar(conn, d, intento, codigo, error):
     if error is None:
         conn.execute("UPDATE deliveries SET status = 'delivered', attempt = %s, response_status = %s, last_error = NULL, "
                      'delivered_at = clock_timestamp(), next_attempt_at = NULL, updated_at = now() WHERE id = %s',
@@ -191,10 +227,9 @@ def _entregar_una(conn, enviar, portal):
                      'updated_at = now() WHERE id = %s',
                      ('dead' if espera is None else 'retrying', intento, codigo, error, espera, espera or 0, d['id']))
         log.warning('entrega %s de alertas: intento %d falló: %s', d['id'], intento, error)
-    return True
 
 
-def despachar(org, enviar=publicar, conn=None, maximo=LOTE):
+def despachar(org, enviar=publicar, conn=None, maximo=LOTE, enviar_siem=enviar_cef):
     """Manda las entregas vencidas de la empresa, cada una en su transacción (o en savepoints de `conn` en pruebas).
     Devuelve cuántas intentó."""
     from cirdan.db import transaction   # solo al despachar: la tarjeta y el cifrado se prueban sin base
@@ -203,10 +238,10 @@ def despachar(org, enviar=publicar, conn=None, maximo=LOTE):
     while intentadas < maximo:
         if conn is not None:
             with conn.transaction():
-                hubo = _entregar_una(conn, enviar, portal)
+                hubo = _entregar_una(conn, enviar, portal, enviar_siem)
         else:
             with transaction(org) as c:
-                hubo = _entregar_una(c, enviar, portal)
+                hubo = _entregar_una(c, enviar, portal, enviar_siem)
         if not hubo:
             break
         intentadas += 1

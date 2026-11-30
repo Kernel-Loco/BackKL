@@ -30,6 +30,7 @@ from cirdan.api.llaves import router as api_keys_router
 from cirdan.api.openapi import instalar as instalar_openapi
 from cirdan.api.operador import router as operator_router
 from cirdan.api.plataforma import router as platform_router
+from cirdan.api.siem_cef import router as siem_router
 from cirdan.api.usuarios import router as users_router
 from cirdan.api.v1 import MAX_ALTA_BODY, router as v1_router
 from cirdan.auth import passwords, totp
@@ -321,6 +322,7 @@ app.include_router(scans_router)
 app.include_router(api_keys_router)
 app.include_router(sources_router)
 app.include_router(integrations_router)
+app.include_router(siem_router)
 app.include_router(platform_router)
 app.include_router(operator_router)
 app.include_router(v1_router)
