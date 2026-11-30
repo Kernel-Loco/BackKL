@@ -83,6 +83,7 @@ EJEMPLOS_PETICION = {
     ('put', '/api/v1/integrations/teams'): {
         'url': 'https://prod-00.westus.logic.azure.com/workflows/<id>/triggers/manual/paths/invoke?sig=<firma>',
         'enabled': True},
+    ('put', '/api/v1/integrations/siem'): {'host': 'siem.acme-demo.mx', 'port': 6514, 'enabled': True},
     ('patch', '/api/v1/users/{user_id}'): {'role': 'manager', 'reason': 'Pasa a la gerencia de TI'},
     ('post', '/api/v1/users/access-review'): {'notes': 'Revisión trimestral: sin cuentas de más'},
     ('post', '/api/v1/platform/organization'): {'organization_id': '<id de la empresa>'},

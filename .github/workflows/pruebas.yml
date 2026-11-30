@@ -152,7 +152,7 @@ jobs:
           pruebas/test_alta_dominio.py pruebas/test_verificacion_txt_api.py pruebas/test_alta_dominio_integracion.py
           pruebas/test_firma.py pruebas/test_firma_base.py
           pruebas/test_enlace_sin_red.py pruebas/test_recuperar_sin_red.py pruebas/test_programador.py pruebas/test_llave_fuentes.py
-          pruebas/test_motivos_falla.py pruebas/test_alertas.py pruebas/test_openapi.py
+          pruebas/test_motivos_falla.py pruebas/test_alertas.py pruebas/test_cef.py pruebas/test_openapi.py
 
       - name: Pruebas sin base ni red
         run: >-
@@ -172,6 +172,11 @@ jobs:
       # la entrega simulada está en test_alertas.py, dentro del contenedor.
       - name: Integración con Teams
         run: python -m unittest pruebas/test_integracion_teams.py
+
+      # RC-124: la API de la integración con el SIEM por CEF. El envío real por TLS está en test_cef.py (sin red) y la
+      # cola con sus reintentos en test_alertas.py.
+      - name: Integración con el SIEM por CEF
+        run: python -m unittest pruebas/test_integracion_siem.py
 
       # #28 (RC-63): el enlace al correo de punta a punta en otro compose, aislado y sin red, con Resend simulado,
       # y en el mismo compose la recuperación de la contraseña con un enlace (RC-335, test_recuperar.py)

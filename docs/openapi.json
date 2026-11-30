@@ -1387,6 +1387,140 @@
         }
       }
     },
+    "/api/v1/integrations/siem": {
+      "get": {
+        "tags": [
+          "integraciones"
+        ],
+        "summary": "La integración CEF de la empresa (solo Admin)",
+        "operationId": "get_siem_api_v1_integrations_siem_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "4XX": {
+            "description": "Error: {\"detail\": \"texto en español\"}. Los códigos de cada ruta están en docs/contrato_api_v1.md",
+            "content": {
+              "application/json": {
+                "example": {
+                  "detail": "Dominio no encontrado para esta organización"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "integraciones"
+        ],
+        "summary": "Conecta o cambia el SIEM que recibe las alertas por CEF sobre syslog TLS (solo Admin)",
+        "operationId": "put_siem_api_v1_integrations_siem_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              },
+              "example": {
+                "host": "siem.acme-demo.mx",
+                "port": 6514,
+                "enabled": true
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Error: {\"detail\": \"texto en español\"}. Los códigos de cada ruta están en docs/contrato_api_v1.md",
+            "content": {
+              "application/json": {
+                "example": {
+                  "detail": "Dominio no encontrado para esta organización"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "integraciones"
+        ],
+        "summary": "Desconecta el SIEM (solo Admin)",
+        "operationId": "delete_siem_api_v1_integrations_siem_delete",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "4XX": {
+            "description": "Error: {\"detail\": \"texto en español\"}. Los códigos de cada ruta están en docs/contrato_api_v1.md",
+            "content": {
+              "application/json": {
+                "example": {
+                  "detail": "Dominio no encontrado para esta organización"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/integrations/siem/test": {
+      "post": {
+        "tags": [
+          "integraciones"
+        ],
+        "summary": "Manda un evento CEF de prueba al SIEM (solo Admin)",
+        "operationId": "test_siem_api_v1_integrations_siem_test_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "4XX": {
+            "description": "Error: {\"detail\": \"texto en español\"}. Los códigos de cada ruta están en docs/contrato_api_v1.md",
+            "content": {
+              "application/json": {
+                "example": {
+                  "detail": "Dominio no encontrado para esta organización"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/platform/organizations": {
       "get": {
         "tags": [
