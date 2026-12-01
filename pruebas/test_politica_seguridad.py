@@ -287,7 +287,7 @@ class PoliticaSeguridadPrivacidad(unittest.TestCase):
         self.assertLess(i_cuenta, i_prueba, "'ese fin' es el de la primera frase y el bloqueo va al final")
         self.assertEqual(frases[3], 'Los de un dominio, igual al vencer o revocarse su última carta.')
         # Lo que la base no deja hacer: hoy no se borra ningún hallazgo que ya entró en un score, porque el rol de
-        # retención no existe y cirdan_app no borra hallazgos (r9-7, r9-9, r10-6).
+        # retención solo borra lo de más de 12 meses (RC-257) y cirdan_app no borra hallazgos (r9-7, r9-9, r10-6).
         self.assertEqual(frases[4], 'Hoy la base no deja borrar ni anonimizar lo bloqueado ni los hallazgos que ya '
                          'entraron en un score, y el fin de la carta no desactiva ni reactiva las cuentas '
                          '(sección 9).', 'el punto 7 cierra con lo que hoy la base no permite')
@@ -306,8 +306,8 @@ class PoliticaSeguridadPrivacidad(unittest.TestCase):
                      'Se borran en un plazo de [30] días, con confirmación',
                      '`cirdan_app` no puede borrar hallazgos, activos, reportes, alertas ni `breach_exposures`, y un '
                      'hallazgo que ya entró en un score no se puede borrar',
-                     'porque solo `cirdan_retention`, que todavía no existe, podrá borrar scores, y solo los de más '
-                     'de 12 meses',
+                     'porque solo `cirdan_retention` (migraciones 039 y 040) puede borrar scores: los de más de 12 '
+                     'meses y los de una empresa que terminó el servicio',
                      'Al terminar la carta, o antes cuando el equipo la revoca al cerrar el curso o porque la empresa '
                      'pide por escrito borrar todos sus datos (sección 11, punto 7), pasan a bloqueo por [plazo] '
                      '(sección 6 de la carta), solo como prueba',
@@ -337,10 +337,9 @@ class PoliticaSeguridadPrivacidad(unittest.TestCase):
                      'con la fecha de su último acceso, pasan a bloqueo',
                      '[plazo] contado desde que se cierran',
                      'El fin de la carta no reinicia el plazo de las que ya estaban cerradas',
-                     'Se borra el mismo día. Hoy no se puede si llegó en un TXT del dominio raíz, porque queda en '
-                     '`dns_txt_verifications.observed_values` (sección 5.5, punto 5), ni la fila de un hallazgo '
-                     'que ya entró en un score ni la de su activo (sección 9). Su evidencia y el valor del activo '
-                     'sí se sobrescriben el mismo día |'):
+                     'Se borra el mismo día. Hoy no se puede borrar la fila de un hallazgo que ya entró en un score ni '
+                     'la de su activo (sección 9). De un TXT del dominio raíz solo queda su huella (sección 5.5, '
+                     'punto 5). Su evidencia y el valor del activo sí se sobrescriben el mismo día |'):
             with self.subTest(seccion='5.6', cita=cita):
                 self.assertIn(cita, retencion)
         fila = next(f for f in retencion.splitlines() if f.startswith('| Carta, datos de quien firma'))
@@ -404,8 +403,9 @@ class PoliticaSeguridadPrivacidad(unittest.TestCase):
                      'aviso',
                      'Falta también que la sección 1.2 de #6 diga que la base frena una revocación solo desde que se '
                      'registra (sección 11, punto 3)',
-                     'hoy no se puede, porque `score_contributions` referencia a `findings` y solo el rol de '
-                     'retención puede borrar scores', 'Hace falta una excepción por organización o anonimizar',
+                     'porque `score_contributions` referencia a `findings` y el rol de retención solo puede borrar '
+                     'scores de más de 12 meses o de una empresa que terminó el servicio',
+                     'Hace falta una excepción por dominio o anonimizar',
                      'Por la misma referencia, tampoco se puede borrar el mismo día la fila de un hallazgo '
                      'guardado por error que ya entró en un score ni la de su activo, como pide la sección 5.6',
                      'una carta que sigue vigente'):

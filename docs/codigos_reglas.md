@@ -1,6 +1,6 @@
 # Códigos de las reglas del score (#30)
 
-La lista de códigos que pide #30 (RC-66): una regla por cada tipo de hallazgo que emiten los recolectores #14 a #20, más las previstas de las extras #62 a #64. Son las 40 reglas del juego v1 (`90000000-0000-4000-8000-000000000001`). Las 01 a 07 están en `db/semillas/001_datos_demo.sql`, las 08 a 30 en `db/semillas/004_reglas_recolectores.sql`, la 31 en `db/semillas/020_regla_contenedores.sql`, la 32 y la 33 de la portada de la visita web (#111, RC-228) en `db/semillas/021_reglas_portada.sql`, que también las pone en los demás juegos que ya existen, y la 34 y la 35, del saludo TLS de la visita web (#121, RC-239), en `db/semillas/022_reglas_tls_sitio.sql`, con su texto y su mapeo en `db/migraciones/021_textos_tls_sitio.sql`, y la 36, de los enlaces para compartir archivos de la nube en repos públicos (#16, RC-247), en `db/semillas/023_regla_enlaces_nube_repos.sql`, con su texto y su mapeo en `db/migraciones/022_texto_enlaces_nube_repos.sql`, y la 37, de los servicios de inteligencia artificial que ve Shodan InternetDB (#144, RC-262), en `db/semillas/024_regla_ia.sql`, con su texto y su mapeo en `db/migraciones/023_texto_ia_internetdb.sql`. Sus textos (título, qué significa y qué hacer) están en la tabla `scoring_rule_texts`: los pone `db/migraciones/003_textos_reglas.sql` y los corrige `db/migraciones/005_textos_revisados.sql`, y la API los devuelve con cada regla y cada explicación ([`contrato_api_v1.md`](contrato_api_v1.md)).
+La lista de códigos que pide #30 (RC-66): una regla por cada tipo de hallazgo que emiten los recolectores #14 a #20, más las previstas de las extras #62 a #64. Son las 42 reglas del juego v1 (`90000000-0000-4000-8000-000000000001`). Las 01 a 07 están en `db/semillas/001_datos_demo.sql`, las 08 a 30 en `db/semillas/004_reglas_recolectores.sql`, la 31 en `db/semillas/020_regla_contenedores.sql`, la 32 y la 33 de la portada de la visita web (#111, RC-228) en `db/semillas/021_reglas_portada.sql`, que también las pone en los demás juegos que ya existen, y la 34 y la 35, del saludo TLS de la visita web (#121, RC-239), en `db/semillas/022_reglas_tls_sitio.sql`, con su texto y su mapeo en `db/migraciones/021_textos_tls_sitio.sql`, y la 36, de los enlaces para compartir archivos de la nube en repos públicos (#16, RC-247), en `db/semillas/023_regla_enlaces_nube_repos.sql`, con su texto y su mapeo en `db/migraciones/022_texto_enlaces_nube_repos.sql`, y la 37, de los servicios de inteligencia artificial que ve Shodan InternetDB (#144, RC-262), en `db/semillas/024_regla_ia.sql`, con su texto y su mapeo en `db/migraciones/023_texto_ia_internetdb.sql`, y la 41 y la 42, de los flujos de GitHub Actions inseguros en repos públicos (#106, RC-223), en `db/semillas/028_reglas_flujos_github_actions.sql`, con su texto y su mapeo en `db/migraciones/041_textos_flujos_github_actions.sql`. Sus textos (título, qué significa y qué hacer) están en la tabla `scoring_rule_texts`: los pone `db/migraciones/003_textos_reglas.sql` y los corrige `db/migraciones/005_textos_revisados.sql`, y la API los devuelve con cada regla y cada explicación ([`contrato_api_v1.md`](contrato_api_v1.md)).
 
 `pruebas/test_catalogo_reglas.py` revisa sin base ni red que esta tabla, las semillas, los textos y los recolectores digan lo mismo. Falla si un recolector declara en `CODIGOS` un código sin regla o con otra severidad. Cada recolector debe emitir solo los códigos de su `CODIGOS`, con esa severidad. La prueba revisa lo que emite de verdad solo en `ejemplo`.
 
@@ -15,7 +15,7 @@ La lista de códigos que pide #30 (RC-66): una regla por cada tipo de hallazgo q
 - **Qué falta:** dependencia de una regla que aún no emite; `—` no significa que la cobertura de cada escaneo sea completa.
 - **Superficie moderna:** categoría del reto, distinta de la categoría del score. `—` indica que no se usa como evidencia de las cinco categorías de esta medición.
 
-## Las 43 reglas
+## Las 45 reglas
 
 | Id | Código | Categoría | Severidad base | Tope | Recolector | Estado | Qué falta | Superficie moderna |
 |---|---|---|---|---|---|---|---|---|
@@ -59,11 +59,13 @@ La lista de códigos que pide #30 (RC-66): una regla por cada tipo de hallazgo q
 | 38 | `cert_internal_name` | infrastructure | low | 8.00 | #14 RC-218 | Lo emite hoy | — | — |
 | 39 | `cert_broad_wildcard` | infrastructure | low | 8.00 | #14 RC-218 | Lo emite hoy | — | — |
 | 40 | `cert_new_issuer` | infrastructure | medium | 10.00 | #14 RC-218 | Lo emite hoy | — | — |
-| 41 | `domain_transfer_unlocked` | infrastructure | medium | 10.00 | #15b RC-221 | Lo emite hoy | — | — |
-| 42 | `dnssec_missing` | infrastructure | low | 8.00 | #15b RC-221 | Lo emite hoy | — | — |
-| 43 | `dns_single_provider` | infrastructure | low | 8.00 | #15 RC-221 | Lo emite hoy | — | — |
+| 41 | `gha_untrusted_code` | configuration | high | 25.00 | #106 RC-223 | Lo emite hoy | — | — |
+| 42 | `gha_unpinned_action` | configuration | low | 8.00 | #106 RC-223 | Lo emite hoy | — | — |
+| 43 | `domain_transfer_unlocked` | infrastructure | medium | 10.00 | #15b RC-221 | Lo emite hoy | — | — |
+| 44 | `dnssec_missing` | infrastructure | low | 8.00 | #15b RC-221 | Lo emite hoy | — | — |
+| 45 | `dns_single_provider` | infrastructure | low | 8.00 | #15 RC-221 | Lo emite hoy | — | — |
 
-Por categoría: infrastructure 24, digital_identity 4, configuration 8 y data_leaks 7. Los secretos y los enlaces para compartir en repos públicos (#16) van a data_leaks y los correos en commits a digital_identity, como pide #30.
+Por categoría: infrastructure 24, digital_identity 4, configuration 10 y data_leaks 7. Los secretos y los enlaces para compartir en repos públicos (#16) van a data_leaks y los correos en commits a digital_identity, como pide #30. Los flujos de GitHub Actions inseguros (#106) van a configuration: los lee el mismo recolector de GitHub, del mismo clon, y sus textos son un borrador que firma Ernesto en el PR.
 
 `spf_missing` también lo emite `cirdan/recolectores/ejemplo.py`, que es solo para pruebas y no cuenta como su recolector.
 

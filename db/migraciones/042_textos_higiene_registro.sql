@@ -1,5 +1,5 @@
 -- =====================================================================
--- Cirdan · db/migraciones/034_textos_higiene_registro.sql (RC-221, #104)
+-- Cirdan · db/migraciones/042_textos_higiene_registro.sql (RC-221, #104)
 -- Texto, firma y mapeo a marcos de las 3 reglas de higiene del registro
 -- del dominio, que salen de datos que ya se consultan, sin otra consulta:
 -- - domain_transfer_unlocked (whois, cirdan/recolectores/rdap.py): el
@@ -8,7 +8,7 @@
 --   no está firmada.
 -- - dns_single_provider (dns, cirdan/recolectores/registros_dns.py):
 --   todos los NS del dominio comparten el mismo dominio registrable.
--- Las reglas de scoring_rules van en la semilla 028, que necesita esta
+-- Las reglas de scoring_rules van en la semilla 029, que necesita esta
 -- migración antes (la FK de scoring_rules.code a scoring_rule_texts).
 -- El texto y su mapeo entran en la misma transacción por la FK diferida
 -- de la 012. Los textos los revisa y los firma ErnestoDL.
@@ -19,7 +19,7 @@
 -- Se puede correr otra vez sin error: lo que ya está no cambia, pero
 -- vuelve a mover updated_at de los 3 textos. Si un texto guardado no es
 -- el de esta migración o lo firmó otra persona, se detiene sin firmar.
--- En una base que ya existe se aplica a mano antes de la semilla 028 y
+-- En una base que ya existe se aplica a mano antes de la semilla 029 y
 -- antes de reconstruir la API (ver db/README.md).
 -- =====================================================================
 
@@ -53,7 +53,7 @@ DECLARE
   distintos text;
 BEGIN
   IF current_setting('server_encoding') <> 'UTF8' THEN
-    RAISE EXCEPTION 'La 034 compara los textos en UTF8 y esta base usa %.', current_setting('server_encoding');
+    RAISE EXCEPTION 'La 042 compara los textos en UTF8 y esta base usa %.', current_setting('server_encoding');
   END IF;
   SELECT string_agg(e.code, ', ') FILTER (WHERE t.code IS NULL
            OR md5(t.title || E'\n' || t.meaning || E'\n' || t.recommendation) <> e.texto
@@ -66,7 +66,7 @@ BEGIN
     ) AS e(code, texto, revisor)
     LEFT JOIN scoring_rule_texts t ON t.code = e.code;
   IF distintos IS NOT NULL THEN
-    RAISE EXCEPTION 'Estos textos no son los de la 034, o ya los firmó otra persona: %. Revísalos antes de firmar.', distintos;
+    RAISE EXCEPTION 'Estos textos no son los de la 042, o ya los firmó otra persona: %. Revísalos antes de firmar.', distintos;
   END IF;
 END $$;
 

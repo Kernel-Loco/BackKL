@@ -24,14 +24,20 @@ from cirdan.api.bitacora import router as audit_log_router
 from cirdan.api.escaneos import router as scans_router
 from cirdan.api.explorer import router as explorer_router
 from cirdan.api.firmas import MAX_SUBIDA_BODY, router as signatures_router
+from cirdan.api.fuentes import router as sources_router
+from cirdan.api.integraciones import router as integrations_router
 from cirdan.api.llaves import router as api_keys_router
+from cirdan.api.openapi import instalar as instalar_openapi
 from cirdan.api.operador import router as operator_router
 from cirdan.api.plataforma import router as platform_router
+from cirdan.api.siem_cef import router as siem_router
+from cirdan.api.usuarios import router as users_router
 from cirdan.api.v1 import MAX_ALTA_BODY, router as v1_router
 from cirdan.auth import passwords, totp
 from cirdan.auth.routes import router as auth_router
 from cirdan.config import config, origenes_permitidos
 from cirdan.db import audit, transaction
+from cirdan.proceso import no_volcable
 from cirdan.version import VERSION
 
 
@@ -43,6 +49,8 @@ async def _arranque(app):
     # Vault.
     # Antes que las llaves, que pueden tardar con Key Vault: publicada por HTTPS, la cookie de sesión va con Secure
     # o la API no arranca (RC-286).
+    # Primero: git y gitleaks corren con el mismo uid y sin esto leerían el entorno de la API en /proc (RC-324).
+    no_volcable()
     comprobar_cookie_segura()
     passwords.comprobar_llave(totp.comprobar_llave())
     yield
@@ -59,9 +67,11 @@ app = FastAPI(
     openapi_url='/openapi.json' if API_DOCS else None,
     title='LowTide API',
     version=VERSION,   # la misma del User-Agent (cirdan/version.py)
-    description='Inicio de sesión con MFA y endpoints de solo lectura sobre la base cirdan (PostgreSQL 16). '
-                'La empresa sale de la sesión y el aislamiento lo aplica Row-Level Security en la base. '
-                'Con DEMO_EXPLORER=true, vista visual de la base en /demo, también con sesión.',
+    description='API de LowTide: inicio de sesión con MFA, alta de dominios con su carta y su TXT, escaneos, '
+                'hallazgos, score, plan de acción, reportes, inventario y administración de la empresa. La empresa '
+                'sale de la sesión (cookie lt_session) o de la llave de API (Authorization: Bearer) y el aislamiento '
+                'lo aplica Row-Level Security en la base. Errores con {"detail": "texto en español"}. El contrato '
+                'completo está en docs/contrato_api_v1.md de BackKL.',
 )
 
 # Tope al cuerpo de las peticiones (RC-298). uvicorn no trae tope y FastAPI junta el cuerpo entero antes de revisar
@@ -310,17 +320,24 @@ async def error_no_manejado(request: Request, exc: Exception):
 app.include_router(auth_router)
 app.include_router(scans_router)
 app.include_router(api_keys_router)
+app.include_router(sources_router)
+app.include_router(integrations_router)
+app.include_router(siem_router)
 app.include_router(platform_router)
 app.include_router(operator_router)
 app.include_router(v1_router)
 app.include_router(signatures_router)
 app.include_router(assistant_router)
 app.include_router(audit_log_router)
+app.include_router(users_router)
 
 # Explorador de la base para la demo (/demo y /db, RC-58). Con false, que es lo de omisión, esas
 # rutas no existen (404). Nunca true en producción.
 if config('DEMO_EXPLORER', 'false').lower() == 'true':
     app.include_router(explorer_router)
+
+# Los ejemplos de cada cuerpo, y de las respuestas si docs/ está junto al código, en /openapi.json y /docs (#53).
+instalar_openapi(app)
 
 
 def query(session, sql, params=()):
@@ -351,7 +368,7 @@ SELECT d.fqdn AS domain,
   FROM domains d
   LEFT JOIN LATERAL (SELECT * FROM domain_authorizations x WHERE x.domain_id = d.id
                       ORDER BY (x.revoked_at IS NULL AND current_date BETWEEN x.valid_from AND x.valid_until) DESC,
-                               x.valid_until DESC LIMIT 1) a ON true
+                               x.created_at DESC, x.valid_until DESC LIMIT 1) a ON true
   LEFT JOIN LATERAL (SELECT v.result FROM dns_txt_verifications v
                       WHERE v.domain_id = d.id ORDER BY v.checked_at DESC LIMIT 1) t ON true
   LEFT JOIN LATERAL (SELECT ds.score FROM domain_scores ds

@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # también corre c
 from pruebas.test_catalogo_reglas import POR_CODIGO  # noqa: E402
 from pruebas.test_crtsh import AHORA  # noqa: E402
 from pruebas.test_subfinder import Cronometro  # noqa: E402
-from cirdan.recolectores import REGISTRO, cargar, contrato, github, gitleaks_reglas  # noqa: E402
+from cirdan.recolectores import REGISTRO, cargar, contrato, flujos_github, github, gitleaks_reglas  # noqa: E402
 from cirdan.recolectores.contrato import FuenteNoResponde  # noqa: E402
 
 TOKEN = 'CIRDAN_FAKE_' + secrets.token_hex(16)
@@ -105,6 +105,31 @@ EJEMPLOS = ('https://drive.google.com/file/d/<ID>/view\n'
             'Usa https://www.dropbox.com/s/SHARED_FOLDER_ID_HERE.\n')
 
 
+# Un flujo de GitHub Actions con los 3 patrones de #106 (RC-223): checkout del PR en pull_request_target, el título del
+# PR dentro de un run y una acción de terceros por etiqueta. Más lo que no debe salir: actions/ por etiqueta, una de
+# terceros fijada por sha, una local, un campo que no escribe un extraño y un run comentado.
+FLUJO_INSEGURO = '''name: ci
+on:
+  pull_request_target:
+    types: [opened]
+jobs:
+  prueba:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: alguien/herramienta@v1
+      - uses: otra/fijada@0123456789abcdef0123456789abcdef01234567
+      - uses: ./local
+      - name: saluda
+        run: |
+          echo "${{ github.event.pull_request.title }}"
+          echo "${{ github.event.pull_request.number }}"
+      # - run: echo ${{ github.event.issue.title }}
+'''
+
+
 def commit(autor, quien, cuando):
     """Una línea de git log con FORMATO_LOG: correo del autor, de quien subió el commit y fecha en epoch."""
     return '%s\x00%s\x00%d' % (autor, quien, cuando)
@@ -156,10 +181,11 @@ class ProcesosSimulados:
     `logs` por repo, y `entornos` también. `fallas` da, por (paso, repo), un código de salida o una excepción, y el paso
     que falla deja su salida a medias, como un proceso cortado."""
 
-    def __init__(self, reporte=None, log=None, reportes=None, logs=None, fallas=None, entornos=''):
+    def __init__(self, reporte=None, log=None, reportes=None, logs=None, fallas=None, entornos='', flujos=None):
         self.reporte = [hallazgo_gitleaks()] if reporte is None else reporte
         self.log = LOG if log is None else log
         self.entornos = entornos
+        self.flujos = flujos or {}   # repo -> {ruta: texto} de .github/workflows/ (#106). Sin él, el repo no tiene
         self.reportes, self.logs, self.fallas = reportes or {}, logs or {}, fallas or {}
         self.llamadas = []
         self.repo = None
@@ -167,6 +193,7 @@ class ProcesosSimulados:
     def __call__(self, comando, timeout, env, cwd, salida=None, disco=None):
         comando = list(comando)
         paso = ('clone' if 'clone' in comando else 'entornos' if '--name-only' in comando
+                else 'flujos' if 'ls-tree' in comando else 'archivo' if 'archive' in comando
                 else 'log' if 'log' in comando else 'gitleaks')
         if paso == 'clone':
             self.repo = comando[comando.index('--') + 1].rsplit('/', 1)[1][:-len('.git')]
@@ -189,10 +216,39 @@ class ProcesosSimulados:
         if paso in ('log', 'entornos'):
             with open(salida, 'x', encoding='utf-8', newline='') as f:
                 f.write(self.logs.get(self.repo, self.log) if paso == 'log' else self.entornos)
+        if paso == 'flujos':
+            with open(salida, 'x', encoding='utf-8', newline='') as f:
+                f.write(lista_flujos(self.flujos.get(self.repo, {})))
+        if paso == 'archivo':
+            rutas = comando[comando.index('--') + 1:]
+            with open(salida, 'xb') as f:
+                f.write(tar_flujos({r: self.flujos[self.repo][r] for r in rutas}))
         return subprocess.CompletedProcess(comando, 0, None, None)
 
     def de(self, paso):
         return [ll for ll in self.llamadas if ll.paso == paso]
+
+
+def lista_flujos(flujos):
+    """La salida de git ls-tree -z -l HEAD -- .github/workflows/ con estos archivos."""
+    return ''.join('100644 blob %s %7d\t%s\0' % (hashlib.sha1(texto.encode()).hexdigest(), len(texto.encode()), ruta)
+                   for ruta, texto in flujos.items())
+
+
+def tar_flujos(flujos):
+    """Un tar como el de git archive con estos archivos (y su carpeta, como pone git)."""
+    import tarfile
+    salida = io.BytesIO()
+    with tarfile.open(fileobj=salida, mode='w:', format=tarfile.PAX_FORMAT) as tar:
+        carpeta = tarfile.TarInfo('.github/workflows/')
+        carpeta.type = tarfile.DIRTYPE
+        tar.addfile(carpeta)
+        for ruta, texto in flujos.items():
+            datos = texto.encode('utf-8')
+            info = tarfile.TarInfo(ruta)
+            info.size = len(datos)
+            tar.addfile(info, io.BytesIO(datos))
+    return salida.getvalue()
 
 
 def sin_procesos(comando, **opciones):
@@ -735,7 +791,7 @@ class Procesos(unittest.TestCase):
                                             '--name-only', '-z', '--', ':(glob)**/pyvenv.cfg',
                                             ':(glob)**/conda-meta/history'])
         self.assertEqual(entornos.timeout, github.TIMEOUT_ENTORNOS)
-        salidas = {'log': 'log.txt', 'entornos': 'entornos.txt'}
+        salidas = {'log': 'log.txt', 'entornos': 'entornos.txt', 'flujos': 'flujos.txt', 'archivo': 'flujos.tar'}
         entorno = {'PATH': os.environ.get('PATH', os.defpath), 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
                    'GIT_TERMINAL_PROMPT': '0', 'GIT_LFS_SKIP_SMUDGE': '1'}
         if os.name == 'nt':
@@ -771,8 +827,9 @@ class Procesos(unittest.TestCase):
             'github: se saltaron 2 repos de más de 100 MB o sin tamaño'])
         self.assertIn('github: cobertura parcial, se revisaron 2 de 4 repos', res.avisos)
         self.assertEqual(res.sin_revisar, ['acme-demo/grande', 'acme-demo/sin-tamano'])   # sin el fork ni el apagado
-        # el secreto y el correo trajeron hallazgos: solo queda el aviso. El de los enlaces no trajo y va a sin_cobertura
-        self.assertEqual(res.sin_cobertura, ['file_share_link_in_repo'])
+        # el secreto y el correo trajeron hallazgos: solo queda el aviso. Los de los enlaces y los flujos no trajeron y
+        # van a sin_cobertura
+        self.assertEqual(res.sin_cobertura, ['file_share_link_in_repo', 'gha_untrusted_code', 'gha_unpinned_action'])
         self.assertEqual(contrato.validar(res, codigos=set(POR_CODIGO)), [])
 
     def test_4_hasta_diez_repos_por_ultimo_push(self):
@@ -782,7 +839,7 @@ class Procesos(unittest.TestCase):
         self.assertEqual([ll.repo for ll in procesos.de('clone')], ['r%02d' % i for i in range(12, 2, -1)])
         self.assertIn('github: se saltaron 3 repos más allá de los 10 más recientes', res.avisos)
         self.assertIn('github: cobertura parcial, se revisaron 10 de 13 repos', res.avisos)
-        self.assertEqual(res.sin_cobertura, ['file_share_link_in_repo'])
+        self.assertEqual(res.sin_cobertura, ['file_share_link_in_repo', 'gha_untrusted_code', 'gha_unpinned_action'])
         self.assertFalse({h.codigo for h in res.hallazgos} & set(res.sin_cobertura))
 
     def test_5_sin_hallazgos_y_con_cobertura_parcial_los_codigos_sin_hallazgos_van_a_sin_cobertura(self):
@@ -790,7 +847,8 @@ class Procesos(unittest.TestCase):
         res, _ = recolectar(ApiSimulada(repos=repos), ProcesosSimulados(reporte=[], log=''))
         self.assertEqual((res.hallazgos, res.sin_cobertura), ([], CODIGOS))
         res, _ = recolectar(ApiSimulada(repos=repos), ProcesosSimulados(log=''))
-        self.assertEqual(res.sin_cobertura, ['file_share_link_in_repo', 'email_in_public_commits'])
+        self.assertEqual(res.sin_cobertura, ['file_share_link_in_repo', 'email_in_public_commits', 'gha_untrusted_code',
+                                             'gha_unpinned_action'])
         self.assertEqual(contrato.validar(res, codigos=set(POR_CODIGO)), [])
 
     def test_6_una_pagina_llena_con_mas_repos_es_cobertura_parcial(self):
@@ -831,8 +889,8 @@ class Procesos(unittest.TestCase):
                                  [['acme-demo/sitio']])
                 self.assertEqual({tuple(h.partes) for h in res.hallazgos if h.codigo == 'email_in_public_commits'},
                                  {('acme-demo/sitio',)})
-                # los códigos traen hallazgos: solo las partes protegen al de api. El de los enlaces no trae
-                self.assertEqual(res.sin_cobertura, ['file_share_link_in_repo'])
+                # los códigos traen hallazgos: solo las partes protegen al de api. Los de enlaces y flujos no traen
+                self.assertEqual(res.sin_cobertura, ['file_share_link_in_repo', 'gha_untrusted_code', 'gha_unpinned_action'])
                 self.assertEqual(contrato.validar(res, codigos=set(POR_CODIGO)), [])
         repos = [repo('r%02d' % i, '2026-10-%02dT00:00:00Z' % (i + 1)) for i in range(13)]
         res, _ = recolectar(ApiSimulada(perfil=dict(PERFIL, public_repos=13), repos=repos), ProcesosSimulados())
@@ -858,12 +916,12 @@ class Procesos(unittest.TestCase):
 
     def test_8_el_tiempo_de_la_corrida_recorta_cada_paso_y_corta_los_repos(self):
         repos = [repo('a', '2026-10-03T00:00:00Z'), repo('b', '2026-10-02T00:00:00Z'), repo('c', '2026-10-01T00:00:00Z')]
-        procesos = ProcesosSimulados()   # con un hallazgo: clon, gitleaks, entornos y git log
+        procesos = ProcesosSimulados()   # con un hallazgo: clon, gitleaks, entornos, git log y la lista de flujos
         res, _ = recolectar(ApiSimulada(repos=repos), procesos, cronometro=Cronometro(32))
         self.assertEqual([ll.repo for ll in procesos.de('clone')], ['a', 'b'])
         self.assertEqual([(ll.paso, ll.timeout) for ll in procesos.llamadas],
-                         [('clone', 120), ('gitleaks', 120), ('entornos', 30), ('log', 60),
-                          ('clone', 72), ('gitleaks', 40), ('entornos', 8)])
+                         [('clone', 120), ('gitleaks', 120), ('entornos', 30), ('log', 60), ('flujos', 30),
+                          ('clone', 40), ('gitleaks', 8)])
         self.assertIn('github: se acabó el tiempo de la corrida al leer los commits de acme-demo/b', res.avisos)
         self.assertIn('github: se acabó el tiempo de la corrida antes de revisar 1 repo', res.avisos)
         self.assertIn('github: cobertura parcial, se revisaron 1 de 3 repos', res.avisos)
@@ -954,14 +1012,164 @@ class Procesos(unittest.TestCase):
         """Lo que la búsqueda cortada deja sin tiempo es el git log de los correos: el repo no cuenta como revisado,
         sale en sin_revisar y no da sus secretos ni un aviso de entornos."""
         repos = [repo('a', '2026-10-03T00:00:00Z'), repo('b', '2026-10-02T00:00:00Z'), repo('c', '2026-10-01T00:00:00Z')]
-        procesos = ProcesosSimulados(fallas={('entornos', 'b'): subprocess.TimeoutExpired('git', 8)})
-        res, _ = recolectar(ApiSimulada(repos=repos), procesos, cronometro=Cronometro(32))
-        self.assertEqual([(ll.paso, ll.repo, ll.timeout) for ll in procesos.llamadas][-2:],
-                         [('gitleaks', 'b', 40), ('entornos', 'b', 8)])
+        procesos = ProcesosSimulados(fallas={('entornos', 'b'): subprocess.TimeoutExpired('git', 12)})
+        res, _ = recolectar(ApiSimulada(repos=repos), procesos, cronometro=Cronometro(29))
+        self.assertEqual([(ll.paso, ll.repo, round(ll.timeout)) for ll in procesos.llamadas][-2:],
+                         [('gitleaks', 'b', 41), ('entornos', 'b', 12)])
         self.assertIn('github: se acabó el tiempo de la corrida al leer los commits de acme-demo/b', res.avisos)
         self.assertEqual([a for a in res.avisos if 'entornos' in a], [])
         self.assertEqual([h.partes for h in res.hallazgos if h.codigo == 'secret_in_public_repo'], [['acme-demo/a']])
         self.assertEqual((res.revisados, res.sin_revisar), (['acme-demo/a'], ['acme-demo/b', 'acme-demo/c']))
+
+
+class Flujos(unittest.TestCase):
+    """#106 (RC-223): flujos de GitHub Actions inseguros, leídos del mismo clon bare sin consultas nuevas."""
+    RUTA = '.github/workflows/ci.yml'
+
+    def recolectar_flujos(self, flujos, **kw):
+        procesos = ProcesosSimulados(reporte=[], flujos=flujos, **kw)
+        res, c = recolectar(procesos=procesos)
+        return res, procesos
+
+    def test_1_los_dos_codigos_con_ruta_linea_y_patron(self):
+        res, _ = self.recolectar_flujos({'sitio': {self.RUTA: FLUJO_INSEGURO}})
+        flujos = [h for h in res.hallazgos if h.codigo.startswith('gha_')]
+        self.assertEqual([(h.codigo, h.severidad, h.evidencia['patron'], h.evidencia['linea'],
+                           h.evidencia['coincidencias'], h.evidencia.get('campo')) for h in flujos],
+                         [('gha_untrusted_code', 'high', 'checkout_del_pr_en_pull_request_target', 11, 1,
+                           'github.event.pull_request.head.sha'),
+                          ('gha_untrusted_code', 'high', 'expresion_no_confiable_en_run', 17, 1,
+                           'github.event.pull_request.title'),
+                          ('gha_unpinned_action', 'low', 'accion_de_terceros_sin_sha', 12, 1, None)])
+        sin_fijar = flujos[2]
+        self.assertEqual(sin_fijar.evidencia['acciones'], ['alguien/herramienta@v1'])
+        for h in flujos:
+            self.assertEqual((h.activo, h.partes, h.evidencia['repo'], h.evidencia['ruta']),
+                             (DOMINIO, ['acme-demo/sitio'], 'acme-demo/sitio', self.RUTA))
+        self.assertEqual(res.sin_cobertura, [])
+        self.assertEqual(contrato.validar(res, codigos=set(POR_CODIGO)), [])
+
+    def test_2_la_evidencia_no_trae_el_archivo_ni_la_linea(self):
+        """Solo ruta, línea, patrón y el nombre del campo: un run puede traer otros datos del repo."""
+        secreto = 'CIRDAN_FAKE_' + secrets.token_hex(16)
+        texto = FLUJO_INSEGURO.replace('echo "${{ github.event.pull_request.title }}"',
+                                       'echo "${{ github.event.pull_request.title }}" %s' % secreto)
+        res, _ = self.recolectar_flujos({'sitio': {self.RUTA: texto}})
+        evidencia = json.dumps([h.evidencia for h in res.hallazgos if h.codigo.startswith('gha_')])
+        for fuera in (secreto, 'echo', 'runs-on', 'pull_request.number'):
+            self.assertNotIn(fuera, evidencia)
+
+    def test_3_lo_que_no_es_inseguro_no_sale(self):
+        casos = {
+            'el código del PR sin pull_request_target': 'on: pull_request\njobs:\n  a:\n    steps:\n'
+                                                        '      - uses: actions/checkout@v4\n        with:\n'
+                                                        '          ref: ${{ github.event.pull_request.head.sha }}\n',
+            'el título fuera de un run': 'on: issues\njobs:\n  a:\n    if: ${{ github.event.issue.title }}\n'
+                                        '    steps:\n      - run: echo hola\n',
+            'un campo que no escribe un extraño': 'on: push\njobs:\n  a:\n    steps:\n'
+                                                 '      - run: echo ${{ github.event.repository.name }}\n',
+            'acciones de GitHub, fijadas, locales o de docker': 'jobs:\n  a:\n    steps:\n'
+                                                                '      - uses: actions/setup-python@v5\n'
+                                                                '      - uses: github/codeql-action/init@v3\n'
+                                                                '      - uses: x/y@0123456789abcdef0123456789abcdef01234567\n'
+                                                                '      - uses: ./accion\n'
+                                                                '      - uses: docker://alpine:3.20\n',
+            'un run comentado': '# - run: echo ${{ github.event.issue.title }}\n',
+        }
+        for caso, texto in casos.items():
+            with self.subTest(caso=caso):
+                self.assertEqual(flujos_github.revisar(self.RUTA, texto), [])
+
+    def test_4_un_hallazgo_sin_fijar_por_repo_con_el_conteo_de_todos_sus_archivos(self):
+        otro = 'jobs:\n  a:\n    steps:\n      - uses: tercero/uno@main\n      - uses: tercero/dos@v2\n'
+        res, _ = self.recolectar_flujos({'sitio': {self.RUTA: FLUJO_INSEGURO, '.github/workflows/otro.yaml': otro}})
+        sin_fijar = [h for h in res.hallazgos if h.codigo == 'gha_unpinned_action']
+        self.assertEqual(len(sin_fijar), 1)
+        e = sin_fijar[0].evidencia
+        self.assertEqual((e['ruta'], e['linea'], e['coincidencias'], e['archivos']), (self.RUTA, 12, 3, 2))
+        self.assertEqual(sorted(e['acciones']), ['alguien/herramienta@v1', 'tercero/dos@v2', 'tercero/uno@main'])
+
+    def test_5_la_huella_no_depende_de_la_linea(self):
+        uno, _ = self.recolectar_flujos({'sitio': {self.RUTA: FLUJO_INSEGURO}})
+        dos, _ = self.recolectar_flujos({'sitio': {self.RUTA: '\n\n\n' + FLUJO_INSEGURO}})
+        self.assertEqual(sorted(h.huella for h in uno.hallazgos if h.codigo.startswith('gha_')),
+                         sorted(h.huella for h in dos.hallazgos if h.codigo.startswith('gha_')))
+        self.assertNotEqual([h.evidencia['linea'] for h in uno.hallazgos if h.codigo.startswith('gha_')],
+                            [h.evidencia['linea'] for h in dos.hallazgos if h.codigo.startswith('gha_')])
+
+    def test_6_topes_solo_la_carpeta_de_flujos_y_hasta_20_archivos_de_512_kb(self):
+        flujos = {'.github/workflows/f%02d.yml' % i: 'jobs: {}\n' for i in range(22)}
+        flujos['.github/workflows/grande.yml'] = 'x' * (flujos_github.MAX_BYTES_FLUJO + 1)
+        lista = lista_flujos(flujos) + lista_flujos({'.github/workflows/sub/x.yml': 'a', '.github/workflows/leeme.md': 'a',
+                                                     '.github/workflows/raro\x01.yml': 'a', 'ci.yml': 'a'})
+        rutas, saltados = flujos_github.leer_lista(lista)
+        self.assertEqual(rutas, sorted('.github/workflows/f%02d.yml' % i for i in range(22))[:20])
+        self.assertEqual(saltados, 4)   # el grande, el del nombre inválido y 2 más allá de los 20
+        res, procesos = self.recolectar_flujos({'sitio': flujos})   # el grande y 2 más allá de los 20
+        self.assertIn('github: se saltaron 3 flujos de GitHub Actions de más de 512 KB, más allá de los 20 por repo o con '
+                      'nombre inválido', res.avisos)
+        self.assertEqual(len(procesos.de('archivo')[0].comando[procesos.de('archivo')[0].comando.index('--') + 1:]), 20)
+
+    def test_7_git_lista_y_saca_solo_esas_rutas_tal_cual_y_sin_flujos_no_corre_archive(self):
+        res, procesos = self.recolectar_flujos({'sitio': {self.RUTA: FLUJO_INSEGURO}})
+        lista, archivo = procesos.de('flujos')[0], procesos.de('archivo')[0]
+        repo_git = os.path.join(lista.cwd, 'repo.git')
+        self.assertEqual(lista.comando, [BINARIOS['git'], *github.OPCIONES_GIT, '-C', repo_git, 'ls-tree', '-z', '-l',
+                                         'HEAD', '--', '.github/workflows/'])
+        self.assertEqual(archivo.comando, [BINARIOS['git'], *github.OPCIONES_GIT, '--literal-pathspecs', '-C', repo_git,
+                                           'archive', '--format=tar', 'HEAD', '--', self.RUTA])
+        self.assertEqual([ll.repo for ll in procesos.de('archivo')], ['sitio'])   # api no tiene flujos
+        self.assertEqual(len(procesos.de('flujos')), 2)
+        _, procesos = self.recolectar_flujos({}, logs={'sitio': ''})
+        self.assertEqual([ll.repo for ll in procesos.de('flujos')], ['api'])   # sitio sin commits: sin rama que leer
+
+    def test_8_un_tar_ilegible_o_una_falla_de_git_es_falla_de_ese_repo(self):
+        with mock.patch.object(github.flujos_github, 'leer_tar', mock.Mock(side_effect=ValueError('x'))):
+            res, _ = self.recolectar_flujos({'sitio': {self.RUTA: FLUJO_INSEGURO}})
+        self.assertIn('github: no se pudieron leer los flujos de GitHub Actions de acme-demo/sitio', res.avisos)
+        self.assertEqual(res.revisados, ['acme-demo/api'])
+        res, _ = self.recolectar_flujos({}, fallas={('flujos', 'api'): 128})
+        self.assertIn('github: no se pudo listar los flujos de GitHub Actions de acme-demo/api (código 128)', res.avisos)
+        with self.assertRaises(ValueError):
+            flujos_github.leer_tar(b'no es un tar' * 100, [self.RUTA])
+        # Del tar solo salen los archivos pedidos.
+        tar = tar_flujos({self.RUTA: 'a', '.github/workflows/otro.yml': 'b'})
+        self.assertEqual(flujos_github.leer_tar(tar, [self.RUTA]), {self.RUTA: 'a'})
+
+    def test_9_graba_y_reproduce_los_flujos_y_una_grabacion_de_antes_queda_sin_cobertura(self):
+        with tempfile.TemporaryDirectory() as d:
+            carpeta = Path(d) / DOMINIO
+            procesos = ProcesosSimulados(flujos={'sitio': {self.RUTA: FLUJO_INSEGURO}})
+            grabado, _ = recolectar(procesos=procesos, modo='grabar', carpeta=carpeta, nueva=True)
+            otra, _ = recolectar(sin_api, sin_procesos, modo='reproducir', carpeta=carpeta)
+            self.assertEqual([(h.codigo, h.huella, h.evidencia) for h in otra.hallazgos],
+                             [(h.codigo, h.huella, h.evidencia) for h in grabado.hallazgos])
+            self.assertIn('gha_untrusted_code', {h.codigo for h in otra.hallazgos})
+            # Una grabación de antes de #106 no trae 'flujos': sus dos códigos quedan sin cobertura, con aviso.
+            for archivo in carpeta.glob('repo_*.json'):
+                grabacion = json.loads(archivo.read_text(encoding='utf-8'))
+                for clave in ('flujos', 'flujos_saltados'):
+                    del grabacion['datos'][clave]
+                archivo.write_text(json.dumps(grabacion), encoding='utf-8')
+            vieja, _ = recolectar(sin_api, sin_procesos, modo='reproducir', carpeta=carpeta)
+        self.assertEqual({h.codigo for h in vieja.hallazgos} & set(flujos_github.CODIGOS), set())
+        self.assertEqual(vieja.sin_cobertura, ['gha_untrusted_code', 'gha_unpinned_action'])
+        self.assertIn(github.SIN_FLUJOS % 'acme-demo/sitio, acme-demo/api', vieja.avisos)
+        self.assertEqual(contrato.validar(vieja, codigos=set(POR_CODIGO)), [])
+
+    def test_10_una_grabacion_cambiada_a_mano_no_mete_otra_cosa(self):
+        buenos = {'regla': 'gha_untrusted_code', 'ruta': self.RUTA, 'patron': 'expresion_no_confiable_en_run',
+                  'linea': 3, 'coincidencias': 1, 'campo': 'github.event.issue.title'}
+        malos = [dict(buenos, regla='otra'), dict(buenos, patron='accion_de_terceros_sin_sha'),
+                 dict(buenos, ruta='README.md'), dict(buenos, ruta='.github/workflows/sub/x.yml'),
+                 dict(buenos, linea=0), dict(buenos, coincidencias='1'), 'texto']
+        limpio = github.flujos_validos([dict(buenos, archivo='todo el flujo', run='echo x'), *malos])
+        self.assertEqual(limpio, [buenos])
+        self.assertEqual(github.flujos_validos([dict(buenos, campo='echo $(id)')])[0]['campo'], None)
+        sin_fijar = {'regla': 'gha_unpinned_action', 'ruta': self.RUTA, 'patron': 'accion_de_terceros_sin_sha',
+                     'linea': 2, 'coincidencias': 2, 'acciones': ['a/b@v1', 'no es una acción', 7]}
+        self.assertEqual(github.flujos_validos([sin_fijar])[0]['acciones'], ['a/b@v1'])
+        self.assertIsNone(github.flujos_validos(None))
 
 
 class Cuota(unittest.TestCase):
@@ -1311,7 +1519,8 @@ class Contrato(unittest.TestCase):
 
     def test_2_por_ejecutar_cumple_el_contrato(self):
         res = por_ejecutar(procesos=ProcesosSimulados(reporte=[
-            hallazgo_gitleaks(), hallazgo_gitleaks('cirdan-enlace-onedrive', 'README.md', Match='REDACTED')]))
+            hallazgo_gitleaks(), hallazgo_gitleaks('cirdan-enlace-onedrive', 'README.md', Match='REDACTED')],
+            flujos={'sitio': {'.github/workflows/ci.yml': FLUJO_INSEGURO}}))
         self.assertEqual(res.estado, 'succeeded', res.error)
         self.assertEqual(contrato.validar(res, codigos=set(POR_CODIGO)), [])
         self.assertLessEqual(res.consultas, github.MAX_CONSULTAS)
@@ -1375,7 +1584,7 @@ class LineaDeComandos(unittest.TestCase):
         codigo, salida = self.correr('acme-demo.mx', '--reproducir')
         self.assertEqual(codigo, 2)
         self.assertIn('Cobertura parcial: no se revisaron secret_in_public_repo ni file_share_link_in_repo ni '
-                      'email_in_public_commits.', salida)
+                      'email_in_public_commits ni gha_untrusted_code ni gha_unpinned_action.', salida)
         self.assertIn('aviso: ' + github.SIN_GRABACION_DOMINIO, salida)
 
 
@@ -1692,6 +1901,20 @@ class Integracion(unittest.TestCase):
                     and not any(p in clave.lower() for p in regla['allowlist']['stopwords'])
                     and not any(r.search('API_KEY=' + clave) for r in salta)):
                 return clave
+
+    def test_13_lee_los_flujos_de_la_rama_por_omision_con_git_real(self):
+        """#106 (RC-223): git ls-tree y git archive reales sobre el clon bare. Un archivo que se llama *.yml no se toma
+        como patrón (--literal-pathspecs) y los de una subcarpeta o de otra extensión no se leen."""
+        textos = {'.github/workflows/ci.yml': FLUJO_INSEGURO, '.github/workflows/*.yml': 'jobs: {}\n',
+                  '.github/workflows/sub/x.yml': FLUJO_INSEGURO, '.github/workflows/leeme.md': FLUJO_INSEGURO}
+        with tempfile.TemporaryDirectory() as d:
+            destino, casa = self.armar(d, textos=textos)
+            datos = github.ClienteGitHub(temporal=d).analizar(destino, casa, ORG, 'sitio', DOMINIO)
+        self.assertEqual([(f['regla'], f['ruta'], f['patron'], f['linea']) for f in datos['flujos']],
+                         [('gha_untrusted_code', '.github/workflows/ci.yml', 'checkout_del_pr_en_pull_request_target', 11),
+                          ('gha_untrusted_code', '.github/workflows/ci.yml', 'expresion_no_confiable_en_run', 17),
+                          ('gha_unpinned_action', '.github/workflows/ci.yml', 'accion_de_terceros_sin_sha', 12)])
+        self.assertEqual(datos['flujos_saltados'], 0)
 
     def test_12_la_plantilla_solo_cuenta_en_el_identificador_y_una_clave_tras_un_punto_y_coma_o_una_barra_sale(self):
         """Un tu_ o un Tu_ en la ruta de SharePoint o en el nombre del archivo de Dropbox no salta el enlace, y la

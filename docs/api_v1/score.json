@@ -17,6 +17,7 @@
   "rule_set_version": 1,
   "reason": "correction",
   "partial_coverage": false,
+  "disabled_sources": [],
   "computed_at": "2026-10-29T20:16:09-06:00",
   "categories": [
     {"category": "infrastructure", "score": 45.0, "band": "medium", "weight": 0.30},
@@ -34,6 +35,7 @@
     {"category": "digital_identity", "subcategory": "exposed_emails", "name": "Correos expuestos", "findings": 0, "penalty": 0.0},
     {"category": "configuration", "subcategory": "email", "name": "Correo", "findings": 1, "penalty": 10.0},
     {"category": "configuration", "subcategory": "server_configuration", "name": "Configuración de servidores", "findings": 0, "penalty": 0.0},
+    {"category": "configuration", "subcategory": "ci_workflows", "name": "Flujos de integración continua", "findings": 0, "penalty": 0.0},
     {"category": "data_leaks", "subcategory": "breaches", "name": "Brechas de datos", "findings": 1, "penalty": 40.0},
     {"category": "data_leaks", "subcategory": "exposed_secrets", "name": "Secretos expuestos", "findings": 0, "penalty": 0.0},
     {"category": "data_leaks", "subcategory": "public_storage", "name": "Almacenamiento público", "findings": 0, "penalty": 0.0}
@@ -53,6 +55,8 @@
     {"code": "email_pattern_exposed", "source": "identity", "reason": "source_not_run"},
     {"code": "exposed_api_docs", "source": "api_docs", "reason": "source_not_run"},
     {"code": "file_share_link_in_repo", "source": "github", "reason": "source_not_run"},
+    {"code": "gha_unpinned_action", "source": "github", "reason": "source_not_run"},
+    {"code": "gha_untrusted_code", "source": "github", "reason": "source_not_run"},
     {"code": "known_vulnerability", "source": "web", "reason": "source_not_run"},
     {"code": "outdated_software", "source": "web", "reason": "source_not_run"},
     {"code": "personal_email_exposed", "source": "identity", "reason": "source_not_run"},
@@ -61,6 +65,6 @@
     {"code": "tls_certificate_invalid", "source": "web", "reason": "source_not_run"},
     {"code": "tls_legacy_only", "source": "web", "reason": "source_not_run"}
   ],
-  "kri_map_version": 8,
+  "kri_map_version": 9,
   "alert": {"threshold": 60, "triggered": true}
 }

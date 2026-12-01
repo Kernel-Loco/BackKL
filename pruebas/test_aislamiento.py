@@ -341,11 +341,11 @@ class MapeoMarcos(unittest.TestCase):
                 raise AssertionError(err)
             return out.splitlines()
 
-        # Los 43 textos y los 43 mapeos con los mismos códigos, y toda regla de scoring_rules con su mapeo. El 43 son
+        # Los 45 textos y los 45 mapeos con los mismos códigos, y toda regla de scoring_rules con su mapeo. El 45 son
         # las reglas de docs/codigos_reglas.md: una regla nueva lo sube.
         self.assertEqual(scalar("SELECT (SELECT count(*) FROM scoring_rule_texts) || ',' ||"
                                 " (SELECT count(*) FROM scoring_rule_framework_mappings) || ',' ||"
-                                " (SELECT count(DISTINCT code) FROM scoring_rules);", user='postgres'), '43,43,43')
+                                " (SELECT count(DISTINCT code) FROM scoring_rules);", user='postgres'), '45,45,45')
         self.assertEqual(filas("SELECT coalesce(t.code, m.rule_code) FROM scoring_rule_texts t"
                                " FULL JOIN scoring_rule_framework_mappings m ON m.rule_code = t.code"
                                " WHERE t.code IS NULL OR m.rule_code IS NULL"
@@ -553,14 +553,51 @@ ROLLBACK;""" % (ACME, BETA, codigos, codigos))
                           '%s false cert_new_issuer infrastructure medium 1.000 10.00' % BETA,
                           'sin las 3: 0'])
 
+    def test_20b_la_semilla_028_llega_a_cada_juego(self):
+        # RC-223 (#106), como la 025 en test_20: la 028 agrega las 2 reglas de los flujos de GitHub Actions a cada
+        # juego que no es v1, activo o no, con la severidad, el peso y el tope de v1. Los juegos de ACME (activo) y BETA
+        # (inactivo) se arman con las reglas de v1 sin esas 2, la 028 corre otra vez y el ROLLBACK lo deshace.
+        semilla = (Path(__file__).resolve().parent.parent / 'db' / 'semillas'
+                   / '028_reglas_flujos_github_actions.sql').read_text(encoding='utf-8')
+        cuerpo = '\n'.join(fila for fila in semilla.splitlines() if fila.strip() not in ('BEGIN;', 'COMMIT;'))
+        codigos = "('gha_untrusted_code', 'gha_unpinned_action')"
+        juego = """
+UPDATE scoring_rule_sets SET is_active = false WHERE organization_id = '%(org)s';
+WITH j AS (
+  INSERT INTO scoring_rule_sets (organization_id, version, category_weights, is_active)
+  SELECT '%(org)s', COALESCE((SELECT max(version) FROM scoring_rule_sets WHERE organization_id = '%(org)s'), 0) + 1,
+         category_weights, %(activo)s FROM scoring_rule_sets WHERE id = '90000000-0000-4000-8000-000000000001'
+  RETURNING id)
+INSERT INTO scoring_rules (rule_set_id, code, category, base_severity, weight, max_penalty)
+SELECT j.id, r.code, r.category, r.base_severity, r.weight, r.max_penalty FROM j CROSS JOIN scoring_rules r
+ WHERE r.rule_set_id = '90000000-0000-4000-8000-000000000001' AND r.code NOT IN %(codigos)s;"""
+        sql = ('BEGIN;' + juego % {'org': ACME, 'activo': 'true', 'codigos': codigos}
+               + juego % {'org': BETA, 'activo': 'false', 'codigos': codigos}
+               + '\n' + cuerpo + """
+SELECT s.organization_id || ' ' || s.is_active || ' ' || r.code || ' ' || r.category || ' ' || r.base_severity
+       || ' ' || r.weight || ' ' || r.max_penalty
+  FROM scoring_rules r JOIN scoring_rule_sets s ON s.id = r.rule_set_id
+ WHERE s.organization_id IN ('%s', '%s') AND r.code IN %s ORDER BY 1;
+SELECT 'sin las 2: ' || count(*) FROM scoring_rule_sets s
+   WHERE (SELECT count(*) FROM scoring_rules r WHERE r.rule_set_id = s.id AND r.code IN %s) <> 2;
+ROLLBACK;""" % (ACME, BETA, codigos, codigos))
+        ok, out, err = psql(sql, user='postgres')
+        self.assertTrue(ok, err)
+        self.assertEqual(out.splitlines()[-5:],
+                         ['%s true gha_unpinned_action configuration low 1.000 8.00' % ACME,
+                          '%s true gha_untrusted_code configuration high 1.000 25.00' % ACME,
+                          '%s false gha_unpinned_action configuration low 1.000 8.00' % BETA,
+                          '%s false gha_untrusted_code configuration high 1.000 25.00' % BETA,
+                          'sin las 2: 0'])
 
-    def test_21_la_semilla_028_llega_a_cada_juego(self):
-        # RC-221, como la 025 en test_20: la 028 agrega las 3 reglas de higiene del registro del dominio (whois y dns)
+
+    def test_21_la_semilla_029_llega_a_cada_juego(self):
+        # RC-221, como la 025 en test_20: la 029 agrega las 3 reglas de higiene del registro del dominio (whois y dns)
         # a cada juego que no es v1, activo o no, con la severidad, el peso y el tope de v1. Los juegos de ACME
-        # (activo) y BETA (inactivo) se arman con las reglas de v1 sin esas 3, la 028 corre otra vez y el ROLLBACK lo
+        # (activo) y BETA (inactivo) se arman con las reglas de v1 sin esas 3, la 029 corre otra vez y el ROLLBACK lo
         # deshace.
         semilla = (Path(__file__).resolve().parent.parent / 'db' / 'semillas'
-                   / '028_reglas_higiene_registro.sql').read_text(encoding='utf-8')
+                   / '029_reglas_higiene_registro.sql').read_text(encoding='utf-8')
         cuerpo = '\n'.join(fila for fila in semilla.splitlines() if fila.strip() not in ('BEGIN;', 'COMMIT;'))
         codigos = "('domain_transfer_unlocked', 'dnssec_missing', 'dns_single_provider')"
         juego = """
