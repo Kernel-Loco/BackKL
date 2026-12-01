@@ -278,6 +278,10 @@ class InventarioActivos(unittest.TestCase):
                           "generate_series(1, %d) n WHERE d.fqdn = 'acme-tienda.mx';" % (PREFIJO_TOPE, tope - ya),
                           user='postgres')
         self.assertTrue(ok, err)
+        # Estadísticas al día: sin ellas la base cree que assets sigue casi vacía, no usa el índice de la 043 al revisar
+        # la FK del padre y borrar los 50 000 en la limpieza tarda más de un minuto (RC-43).
+        ok, _, err = psql('ANALYZE assets;', user='postgres')
+        self.assertTrue(ok, err)
         url = '/api/v1/assets?formato=csv&domain=acme-tienda.mx'
         code, texto = descargar(url, self.alex)
         self.assertEqual(code, 200, texto[:200])
