@@ -47,13 +47,29 @@ def totp(secret, step):
 
 
 def next_code(email):
-    """Un código que la API todavía no ha visto para esa cuenta (no se puede reusar un código)."""
+    """Un código que la API todavía no ha visto para esa cuenta (no se puede reusar un código).
+
+    La API no acepta un paso igual o anterior al último que usó la cuenta (users.last_totp_step). Si para dar uno nuevo
+    habría que esperar al siguiente paso de 30 s, primero se borra ese último paso en la base desechable, como entrar()
+    de test_auth.py, y sirve el paso actual (RC-43: cada espera eran hasta 30 s y el CI tardaba unos 10 min). Si no se
+    puede borrar (dentro del contenedor no hay docker), espera como antes."""
     current = int(time.time() // STEP)
     step = current if email not in _last_step else _last_step[email] + 1
+    if step > current + 1 and _olvidar_ultimo_paso(email):
+        step = current
     while step > int(time.time() // STEP) + 1:  # la API acepta hasta un paso adelante
         time.sleep(1)
     _last_step[email] = step
     return totp(SECRETS[email], step)
+
+
+def _olvidar_ultimo_paso(email):
+    """Borra users.last_totp_step de la cuenta en la base desechable. True si se pudo."""
+    try:
+        psql("UPDATE users SET last_totp_step = NULL WHERE email = '%s'" % email.replace("'", "''"))
+    except (OSError, RuntimeError, subprocess.CalledProcessError):
+        return False
+    return True
 
 
 def psql(sql):
