@@ -24,7 +24,7 @@ class CapaNavigator(unittest.TestCase):
                          'la capa no coincide con las migraciones: corre python -m cirdan.navigator --escribir')
 
     def test_2_cada_regla_del_catalogo_tiene_su_mapeo(self):
-        """Las 42 reglas de docs/codigos_reglas.md, con técnica o sin ella: ninguna se queda fuera de la capa."""
+        """Las 45 reglas de docs/codigos_reglas.md, con técnica o sin ella: ninguna se queda fuera de la capa."""
         catalogo = set(re.findall(r'^\| \d{2} \| `([a-z0-9_]+)`', CODIGOS.read_text(encoding='utf-8'), re.M))
         self.assertGreaterEqual(len(catalogo), 40)
         self.assertEqual(set(navigator.mapeo()), catalogo)

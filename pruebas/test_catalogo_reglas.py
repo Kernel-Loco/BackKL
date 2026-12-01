@@ -162,6 +162,7 @@ HUELLAS_DB = {
     'db/migraciones/037_cartas_y_txt.sql': '2154ee0e2242322414f301388509681f928365bc9c0683a1718d885ec4dd2401',
     'db/migraciones/039_rol_retencion.sql': 'd8d94c85213f734d41b7708753c885832a8cf38bf4c6ddfcaea2f7315bdf7372',
     'db/migraciones/041_textos_flujos_github_actions.sql': 'c12cfd99283b5ef0975f3bde3cc2e51ebf5d57f04a4805ee0d79b9a04efd7c26',
+    'db/migraciones/042_textos_higiene_registro.sql': '0ed8ea52fac2d096cb851bd9ffc9d40d9780c2a2649857846afc301a5816edb8',
     'db/semillas/001_datos_demo.sql': 'fe4bd48276a8366a15578bdc14c3d65d869bc4586afec745d5a3dc97b1e71efb',
     'db/semillas/004_reglas_recolectores.sql': '7d7ce5d07352db3a706a892681c2fd70a9182e3ff0a72e7b83aebd1c2eec47c0',
     'db/semillas/020_regla_contenedores.sql': '6df33599a52a8169f49967164fa7d14d764cf593fd9cbe4603b5226452e9a2c7',
@@ -171,6 +172,7 @@ HUELLAS_DB = {
     'db/semillas/024_regla_ia.sql': '6285af52ddd661d21e25cc5d46a8b1fda97c5c0cd3f22ad86394cd7850ec516f',
     'db/semillas/025_reglas_higiene_certificados.sql': 'e83d2c5a8d274d90d51b24cfb75fb12057af687bc9b191ed3842b5e0386fde9b',
     'db/semillas/028_reglas_flujos_github_actions.sql': 'd336c4c48b86cb789f4722881a079e5b3ff2a2bba2e347357a17559f8f00406b',
+    'db/semillas/029_reglas_higiene_registro.sql': '728ceead1892560406fe2b74c54df774ae14b723f09de6c0469bcba4c7e31f45',
 }
 
 
@@ -547,7 +549,7 @@ class Reglas(unittest.TestCase):
             self.assertIsNotNone(numero, '%r: su recolector en docs/codigos_reglas.md no empieza con #' % fila[1])
             if 14 <= int(numero.group(1)) <= 20:
                 osint.append(fila[1])
-        self.assertEqual(len(osint), 31, 'docs/codigos_reglas.md ya no tiene 31 reglas de #14 a #20')
+        self.assertEqual(len(osint), 34, 'docs/codigos_reglas.md ya no tiene 34 reglas de #14 a #20')
         self.assertEqual([c for c in sorted(osint) if revisor.get(c) != 'ErnestoDL'], [],
                          'reglas OSINT cuyo texto final no firmó ErnestoDL en las migraciones de db/')
 
