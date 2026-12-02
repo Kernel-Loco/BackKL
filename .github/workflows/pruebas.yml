@@ -48,7 +48,7 @@ jobs:
         run: |
           cp .env.example .env
           al_azar() { python -c "import secrets; print(secrets.token_urlsafe(24))"; }
-          for var in POSTGRES_PASSWORD CIRDAN_APP_PASSWORD VALKEY_PASSWORD VALKEY_ADMIN_PASSWORD; do
+          for var in POSTGRES_PASSWORD CIRDAN_APP_PASSWORD CIRDAN_RETENTION_PASSWORD VALKEY_PASSWORD VALKEY_ADMIN_PASSWORD; do
             sed -i "s|^$var=.*|$var=$(al_azar)|" .env
           done
           llave=$(python -c "import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())")
@@ -103,6 +103,21 @@ jobs:
         run: |
           docker compose logs db | grep -q 'cirdan: base lista'
 
+      - name: Inteligencia en base aislada
+        run: |
+          docker compose exec -T db psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE inteligencia_prueba"
+          docker compose exec -T db psql -U postgres -d inteligencia_prueba -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE TABLE public.cves (
+            cve_id text PRIMARY KEY, cvss_base_score numeric(3,1), epss_score numeric(6,5),
+            epss_percentile numeric(6,5), in_kev boolean NOT NULL DEFAULT false, kev_date_added date,
+            intel_updated_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now()
+          );
+          ALTER ROLE cirdan_intel PASSWORD 'solo-prueba-ci';
+          SQL
+          docker compose exec -T db psql -U postgres -d inteligencia_prueba -v ON_ERROR_STOP=1 < db/migraciones/038_inteligencia_amenazas.sql
+          docker compose run --rm -e "INTEL_TEST_DSN=host=db dbname=inteligencia_prueba user=cirdan_intel password=solo-prueba-ci" \
+            -v "$PWD/pruebas:/app/pruebas:ro" api python -m unittest -v pruebas/test_inteligencia.py
+
       # age cifra el respaldo de la base (db/respaldo, RC-233). test_respaldo.py falla si falta, no se salta.
       - name: Instalar age para la prueba del respaldo
         run: sudo apt-get update -q && sudo apt-get install -y -q age
@@ -110,9 +125,9 @@ jobs:
       - name: Pruebas de la base y la API
         run: >-
           python -m unittest pruebas/test_aislamiento.py pruebas/test_dominio_prueba.py pruebas/test_organizacion_lowtide.py pruebas/test_api.py
-          pruebas/test_auth.py pruebas/test_alta_totp.py pruebas/test_passkeys.py pruebas/test_escaneos_api.py pruebas/test_api_v1.py pruebas/test_bitacora.py pruebas/test_bitacora_descargas.py pruebas/test_inventario_activos.py pruebas/test_llaves_api.py
+          pruebas/test_auth.py pruebas/test_alta_totp.py pruebas/test_passkeys.py pruebas/test_escaneos_api.py pruebas/test_api_v1.py pruebas/test_bitacora.py pruebas/test_bitacora_descargas.py pruebas/test_inventario_activos.py pruebas/test_llaves_api.py pruebas/test_usuarios_admin.py
           pruebas/test_superadmin.py pruebas/test_operador.py pruebas/test_candados_base.py pruebas/test_valkey_acl.py pruebas/test_fuentes_por_cliente.py
-          pruebas/test_respaldo.py pruebas/test_respaldo_cartas.py
+          pruebas/test_respaldo.py pruebas/test_respaldo_cartas.py pruebas/test_retencion.py pruebas/test_fin_servicio.py
 
       # Integracion de test_github.py corre git y gitleaks reales con gitleaks_cirdan.toml. En el runner se salta,
       # porque no trae gitleaks. Aquí INTEGRACION_GITHUB=1 hace que falle si a la imagen le faltan.
@@ -137,20 +152,31 @@ jobs:
           pruebas/test_alta_dominio.py pruebas/test_verificacion_txt_api.py pruebas/test_alta_dominio_integracion.py
           pruebas/test_firma.py pruebas/test_firma_base.py
           pruebas/test_enlace_sin_red.py pruebas/test_recuperar_sin_red.py pruebas/test_programador.py pruebas/test_llave_fuentes.py
-          pruebas/test_motivos_falla.py
+          pruebas/test_motivos_falla.py pruebas/test_alertas.py pruebas/test_cef.py pruebas/test_openapi.py
 
       - name: Pruebas sin base ni red
         run: >-
           python -m unittest pruebas/test_criterio.py pruebas/test_motor_score.py pruebas/test_plan_accion.py
-          pruebas/test_cambios.py pruebas/test_cobertura.py
+          pruebas/test_cambios.py pruebas/test_cobertura.py pruebas/test_triage.py
           pruebas/test_contrato.py pruebas/test_crtsh.py pruebas/test_certspotter.py pruebas/test_contrato_api.py
           pruebas/test_catalogo_reglas.py pruebas/test_subfinder.py pruebas/test_registros_dns.py
-          pruebas/test_github.py pruebas/test_shodan.py pruebas/test_rdap.py pruebas/test_geoip.py pruebas/test_borde.py
+          pruebas/test_github.py pruebas/test_shodan.py pruebas/test_rdap.py pruebas/test_geoip.py pruebas/test_borde.py pruebas/test_navigator.py
           pruebas/test_huellas.py pruebas/test_visita.py pruebas/test_api_docs.py pruebas/test_dataset_ml.py
-          pruebas/test_contrasenas_comunes.py pruebas/test_identidad.py pruebas/test_hibp.py
+          pruebas/test_contrasenas_comunes.py pruebas/test_identidad.py pruebas/test_hibp.py pruebas/test_cuentas.py
           pruebas/test_exportar.py pruebas/test_reporte.py pruebas/test_politica_seguridad.py pruebas/test_plan_zap.py pruebas/test_reto_hackeo.py pruebas/test_pruebas_usuarios.py pruebas/test_pentest_reporte.py pruebas/test_asvs.py pruebas/test_siem.py pruebas/test_despliegue.py
-          pruebas/test_reporte_tecnico.py
+          pruebas/test_reporte_tecnico.py pruebas/test_medicion.py
           pruebas/test_ci.py pruebas/test_cadena_suministro.py pruebas/test_terraform.py pruebas/test_alcance_carta.py
+          pruebas/test_alertas_tarjeta.py
+
+      # RC-114: la API de la integración con Teams contra la pila del CI. No sale nada a la red: la URL es de prueba y
+      # la entrega simulada está en test_alertas.py, dentro del contenedor.
+      - name: Integración con Teams
+        run: python -m unittest pruebas/test_integracion_teams.py
+
+      # RC-124: la API de la integración con el SIEM por CEF. El envío real por TLS está en test_cef.py (sin red) y la
+      # cola con sus reintentos en test_alertas.py.
+      - name: Integración con el SIEM por CEF
+        run: python -m unittest pruebas/test_integracion_siem.py
 
       # #28 (RC-63): el enlace al correo de punta a punta en otro compose, aislado y sin red, con Resend simulado,
       # y en el mismo compose la recuperación de la contraseña con un enlace (RC-335, test_recuperar.py)

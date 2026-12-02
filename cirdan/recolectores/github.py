@@ -99,7 +99,7 @@ from pathlib import Path
 
 from cirdan.config import config
 from cirdan.ml import caracteristicas as rubrica
-from cirdan.recolectores import contrato, transporte
+from cirdan.recolectores import contrato, flujos_github, transporte
 from cirdan.recolectores.contrato import CARPETA_GRABADAS as RAIZ_GRABADAS
 from cirdan.recolectores.contrato import (NOMBRE_VALIDO, Activo, FuenteNoResponde, Grabadora, Hallazgo, Resultado,
                                           SinGrabacion, con_reintentos, en_alcance_nombre, fecha_iso, nombre_archivo)
@@ -108,10 +108,13 @@ FUENTE = 'github'
 CARPETA_GRABADAS = RAIZ_GRABADAS / 'github'
 REGLAS = Path(__file__).resolve().parent / 'gitleaks_cirdan.toml'
 
-# Código de regla -> severidad base. Los tres existen en el catálogo de reglas (semilla 004 y, el de los enlaces, 023).
-CODIGOS = {'secret_in_public_repo': 'critical', 'file_share_link_in_repo': 'medium', 'email_in_public_commits': 'low'}
+# Código de regla -> severidad base. Todos existen en el catálogo de reglas (semilla 004; el de los enlaces, 023; los
+# de los flujos de GitHub Actions, 028).
+CODIGOS = {'secret_in_public_repo': 'critical', 'file_share_link_in_repo': 'medium', 'email_in_public_commits': 'low',
+           'gha_untrusted_code': 'high', 'gha_unpinned_action': 'low'}
 TIPOS = {'secret_in_public_repo': 'secreto_en_repositorio', 'file_share_link_in_repo': 'enlace_compartido_en_repositorio',
-         'email_in_public_commits': 'correo_en_commits'}
+         'email_in_public_commits': 'correo_en_commits', 'gha_untrusted_code': 'flujo_ci_con_codigo_no_confiable',
+         'gha_unpinned_action': 'accion_ci_sin_fijar'}
 # Regla de gitleaks (gitleaks_reglas.REGLAS_ENLACES) -> servicio. Lo que sale de ellas da file_share_link_in_repo y no
 # secret_in_public_repo.
 SERVICIOS_ENLACE = {'cirdan-enlace-google-drive': 'google_drive', 'cirdan-enlace-onedrive': 'onedrive',
@@ -135,6 +138,7 @@ TIMEOUT_CLON = 120               # segundos por clon
 TIMEOUT_GITLEAKS = 120           # segundos por gitleaks
 TIMEOUT_LOG = 60                 # segundos por git log
 TIMEOUT_ENTORNOS = 30            # segundos por el git log que busca entornos de Python
+TIMEOUT_FLUJOS = 30              # segundos por cada paso de git que lee los flujos de GitHub Actions
 TIEMPO_CORRIDA = 360             # segundos de toda la corrida: ningún paso empieza ni sigue después
 MIN_RESTANTE = 5                 # con menos segundos que esto ya no se empieza otro repo
 # Peor caso de una corrida para el límite diario (#13b): perfil y página de repos con sus 3 intentos y un clon por repo.
@@ -178,6 +182,8 @@ SIN_CUOTA = 'github: GitHub no dio permiso o se acabó su cuota por hora (403 o 
 SIN_GRABACION_DOMINIO = 'github: no hay grabación de GitHub de este dominio, no se revisó GitHub'
 SIN_REDACTAR = 'github: gitleaks entregó un hallazgo sin redactar y se descartó la corrida'
 SIN_ENTORNOS = '%s, así que sus secretos salen sin descartar los de paquetes instalados'   # %s: la FallaRepo
+SIN_FLUJOS = ('github: la grabación de %s no trae sus flujos de GitHub Actions, no se revisaron')   # %s: los repos
+FLUJOS_SALTADOS = 'github: se %s %s de GitHub Actions de más de 512 KB, más allá de los 20 por repo o con nombre inválido'
 SALTADOS = {'fork': 'fork', 'deshabilitado': 'deshabilitado', 'grande': 'de más de 100 MB o sin tamaño',
             'nombre_invalido': 'con nombre inválido', 'sobra': 'más allá de los %d más recientes' % MAX_REPOS}
 PARCIALES = ('grande', 'nombre_invalido', 'sobra')   # saltados que sí son cobertura parcial
@@ -490,7 +496,33 @@ def revision_valida(datos, dominio):
     return {'secretos': [{'regla': regla, 'ruta': ruta, 'primera_vez': primera, 'ultima_vez': ultima}
                          for (ruta, regla), (primera, ultima) in sorted(secretos.items())],
             'correos': [correos[c] for c in sorted(correos)],
-            'ajenos': conteo(datos.get('ajenos')), 'invalidos': conteo(datos.get('invalidos'))}
+            'ajenos': conteo(datos.get('ajenos')), 'invalidos': conteo(datos.get('invalidos')),
+            'flujos': flujos_validos(datos.get('flujos')), 'flujos_saltados': conteo(datos.get('flujos_saltados'))}
+
+
+def flujos_validos(flujos):
+    """Lo que flujos_github.revisar() halló en los flujos de un repo, revisado otra vez por lista blanca. None si no se
+    revisaron: una grabación de antes de #106 no los trae, y entonces sus dos códigos quedan sin cobertura."""
+    if not isinstance(flujos, list):
+        return None
+    validos = {}
+    for f in flujos:
+        if not (isinstance(f, dict) and f.get('regla') in flujos_github.PATRONES
+                and f.get('patron') in flujos_github.PATRONES[f['regla']] and flujos_github.ruta_valida(f.get('ruta'))
+                and type(f.get('linea')) is int and f['linea'] > 0
+                and type(f.get('coincidencias')) is int and f['coincidencias'] > 0):
+            continue
+        x = {k: f[k] for k in ('regla', 'ruta', 'patron', 'linea', 'coincidencias')}
+        if f['regla'] == flujos_github.UNPINNED:
+            acciones = f.get('acciones') if isinstance(f.get('acciones'), list) else []
+            x['acciones'] = [a for a in acciones if isinstance(a, str) and flujos_github.ACCION.fullmatch(a)][
+                :flujos_github.MAX_EJEMPLOS]
+        else:
+            campo = f.get('campo')
+            m = flujos_github.CAMPO.fullmatch(campo) if isinstance(campo, str) else None
+            x['campo'] = campo if m else None
+        validos[(x['ruta'], x['patron'])] = x
+    return [validos[k] for k in sorted(validos)]
 
 
 # ---------------------------------------------------------------- procesos y HTTP
@@ -820,10 +852,40 @@ class ClienteGitHub:
         if demasiado:
             raise FallaRepo('github: los commits de %s/%s pasan de %d MB' % (org, repo, MAX_LOG // 2 ** 20))
         correos, ajenos, invalidos = leer_correos(texto, dominio)
-        datos = {'secretos': secretos, 'correos': correos, 'ajenos': ajenos, 'invalidos': invalidos}
+        # Sin commits (un repo vacío) no hay rama por omisión que leer: no tiene flujos.
+        flujos, saltados = self._flujos(git, destino, casa, org, repo) if texto.strip() else ([], 0)
+        datos = {'secretos': secretos, 'correos': correos, 'ajenos': ajenos, 'invalidos': invalidos, 'flujos': flujos,
+                 'flujos_saltados': saltados}
         if sin_entornos:
             datos['sin_entornos'] = sin_entornos   # el texto fijo de la FallaRepo, que dice la causa
         return datos
+
+    def _flujos(self, git, destino, casa, org, repo):
+        """(hallazgos, saltados) de los flujos de GitHub Actions de la rama por omisión (#106, RC-223), del mismo clon y
+        sin red: git ls-tree los lista y git archive saca solo esos archivos en un tar, que se lee en memoria sin
+        extraer nada (flujos_github). --literal-pathspecs hace que git tome cada ruta tal cual, aunque el repo la
+        nombre como un patrón. Una falla es falla del repo, como la de los correos."""
+        lista = os.path.join(casa, 'flujos.txt')
+        self._correr([git, *OPCIONES_GIT, '-C', destino, 'ls-tree', '-z', '-l', 'HEAD', '--', flujos_github.CARPETA],
+                     casa, TIMEOUT_FLUJOS, 'listar los flujos de GitHub Actions de', org, repo, salida=lista)
+        try:
+            if os.path.getsize(lista) > flujos_github.MAX_LISTA:
+                raise ValueError('lista demasiado grande')
+            rutas, saltados = flujos_github.leer_lista(Path(lista).read_bytes().decode('utf-8', 'replace'))
+        except (OSError, ValueError):
+            raise FallaRepo('github: no se pudieron listar los flujos de GitHub Actions de %s/%s' % (org, repo)) from None
+        if not rutas:
+            return [], saltados
+        tar = os.path.join(casa, 'flujos.tar')
+        self._correr([git, *OPCIONES_GIT, '--literal-pathspecs', '-C', destino, 'archive', '--format=tar', 'HEAD', '--',
+                      *rutas], casa, TIMEOUT_FLUJOS, 'leer los flujos de GitHub Actions de', org, repo, salida=tar)
+        try:
+            if os.path.getsize(tar) > flujos_github.MAX_TAR:
+                raise ValueError('tar demasiado grande')
+            textos = flujos_github.leer_tar(Path(tar).read_bytes(), rutas)
+        except (OSError, ValueError):
+            raise FallaRepo('github: no se pudieron leer los flujos de GitHub Actions de %s/%s' % (org, repo)) from None
+        return [f for ruta in rutas if ruta in textos for f in flujos_github.revisar(ruta, textos[ruta])], saltados
 
     def _entornos(self, git, destino, casa, org, repo):
         """Las carpetas de los entornos de Python que el repo trae o trajo en su historial (leer_entornos). Con
@@ -924,6 +986,39 @@ def hallazgo_correo(correo, datos, ahora, partes=None):
                     _huella(codigo, correo), partes=list(datos['repos'] if partes is None else partes))
 
 
+def hallazgo_flujo(dominio, repo, flujo, ahora):
+    """gha_untrusted_code sobre el dominio (#106, RC-223): un flujo de GitHub Actions que corre código o texto de un
+    extraño con los permisos del repo. Uno por repo, archivo y patrón. La evidencia lleva repo, ruta, la primera línea,
+    cuántas veces coincidió, el patrón y el nombre del campo (como github.event.issue.title), nunca el archivo ni la
+    línea. La huella no lleva la línea, que se mueve al editar el archivo."""
+    codigo = 'gha_untrusted_code'
+    titulo = 'Flujo de GitHub Actions que corre código de un extraño: %s, archivo %s' % (repo, flujo['ruta'])
+    huella = _huella(codigo, repo, flujo['ruta'], flujo['patron'])
+    evidencia = {'title': titulo, 'repo': repo, 'ruta': flujo['ruta'], 'linea': flujo['linea'],
+                 'coincidencias': flujo['coincidencias'], 'patron': flujo['patron'], 'campo': flujo.get('campo')}
+    return Hallazgo(codigo, CODIGOS[codigo], dominio, titulo, evidencia,
+                    _caracteristicas(codigo, 'domain', evidencia, ahora, rubrica.sensibilidad(codigo, evidencia, ahora)),
+                    huella, clave='%s:%s:%s' % (repo, flujo['ruta'], flujo['patron']), partes=[repo])
+
+
+def hallazgo_sin_fijar(dominio, repo, flujos, ahora):
+    """gha_unpinned_action sobre el dominio (#106, RC-223): acciones de terceros fijadas por etiqueta o rama en los
+    flujos de un repo. Uno por repo, con el conteo de todos sus archivos. La evidencia lleva la primera ruta y línea, el
+    total y hasta MAX_EJEMPLOS acciones (dueño/acción@ref, que ya son públicas)."""
+    codigo = 'gha_unpinned_action'
+    primero = min(flujos, key=lambda f: (f['ruta'], f['linea']))
+    acciones = list(dict.fromkeys(a for f in flujos for a in f.get('acciones') or ()))[:flujos_github.MAX_EJEMPLOS]
+    total = sum(f['coincidencias'] for f in flujos)
+    titulo = 'Acciones de GitHub Actions de terceros sin fijar a un commit: %s' % repo
+    huella = _huella(codigo, repo)
+    evidencia = {'title': titulo, 'repo': repo, 'ruta': primero['ruta'], 'linea': primero['linea'],
+                 'coincidencias': total, 'archivos': len({f['ruta'] for f in flujos}), 'patron': primero['patron'],
+                 'acciones': acciones}
+    return Hallazgo(codigo, CODIGOS[codigo], dominio, titulo, evidencia,
+                    _caracteristicas(codigo, 'domain', evidencia, ahora, rubrica.sensibilidad(codigo, evidencia, ahora)),
+                    huella, clave=repo, partes=[repo])
+
+
 def _cuantos(n, singular, plural):
     return '%d %s' % (n, singular if n == 1 else plural)
 
@@ -1003,11 +1098,20 @@ def _revisar(res, cliente, org, dominio, ahora):
         'blog_del_dominio': perfil['blog_del_dominio'], 'correo_del_dominio': perfil['correo_del_dominio'],
         'repos_revisados': revisados_nombres, 'repos_saltados': {k: v for k, v in saltados.items() if v}}}))
 
-    correos, ajenos, invalidos, sin_entornos = {}, 0, 0, []
+    correos, ajenos, invalidos, sin_entornos, sin_flujos, flujos_saltados = {}, 0, 0, [], [], 0
     for nombre, datos in revisados:
         repo = '%s/%s' % (login, nombre)
         aviso = SIN_ENTORNOS % datos['sin_entornos'] if datos.get('sin_entornos') else None
         res.hallazgos += [hallazgo_de_gitleaks(res.dominio, repo, s, ahora, aviso) for s in datos['secretos']]
+        if datos.get('flujos') is None:   # una grabación de antes de #106
+            sin_flujos.append(repo)
+        else:
+            res.hallazgos += [hallazgo_flujo(res.dominio, repo, f, ahora) for f in datos['flujos']
+                              if f['regla'] == flujos_github.UNTRUSTED]
+            sin_fijar = [f for f in datos['flujos'] if f['regla'] == flujos_github.UNPINNED]
+            if sin_fijar:
+                res.hallazgos.append(hallazgo_sin_fijar(res.dominio, repo, sin_fijar, ahora))
+            flujos_saltados += datos.get('flujos_saltados') or 0
         if aviso:
             sin_entornos.append(aviso)
         ajenos += datos['ajenos']
@@ -1028,6 +1132,11 @@ def _revisar(res, cliente, org, dominio, ahora):
                                                      SALTADOS[motivo]))
     res.avisos += fallas
     res.avisos += sin_entornos
+    if sin_flujos:
+        res.avisos.append(SIN_FLUJOS % ', '.join(sin_flujos))
+    if flujos_saltados:
+        res.avisos.append(FLUJOS_SALTADOS % ('saltó' if flujos_saltados == 1 else 'saltaron',
+                                             _cuantos(flujos_saltados, 'flujo', 'flujos')))
     if sin_grabacion:
         res.avisos.append('github: falta la grabación de %s' % _cuantos(sin_grabacion, 'repo', 'repos'))
     if sin_tiempo:
@@ -1054,6 +1163,12 @@ def _revisar(res, cliente, org, dominio, ahora):
         if not mas_paginas and all(r['nombre'] for r in revisables):  # se conocen todos los que se revisarían
             res.sin_revisar = [x for x in dict.fromkeys('%s/%s' % (login, r['nombre']) for r in revisables)
                                if x not in res.revisados]
+    if sin_flujos:
+        # Sin los flujos de algún repo, los dos códigos de flujos no se revisaron del todo: van a sin_cobertura si no
+        # trajeron hallazgos, como los demás con cobertura parcial.
+        con_hallazgos = {h.codigo for h in res.hallazgos}
+        faltan = set(res.sin_cobertura or ()) | {c for c in flujos_github.CODIGOS if c not in con_hallazgos}
+        res.sin_cobertura = [c for c in CODIGOS if c in faltan]
     cliente.terminar()
     return res
 

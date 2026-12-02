@@ -17,7 +17,8 @@ la base, el volumen con las cartas cifradas y la llave de cartas; la restauraci�
 documento referenciado antes de usar los destinos nuevos. El respaldo usa la retención actual de Azure: inmutabilidad
 de 7 días y borrado entre 30 y 32 días. En la VM, la llave de cartas va como URL versionada de Key Vault
 en `CARTA_KEY_VAULT_SECRET_URL`. Sin ninguna llave de cartas, el alta da error y el respaldo diario guarda solo la base
-en el formato antiguo `.dump.age`. La verificación TXT de dominios ya registrados sigue
+en el formato antiguo `.dump.age`. Si hay cartas en el volumen o `CARTA_ALTA_ENABLED=true` y no hay llave, el respaldo falla
+(RC-339). El respaldo necesita el contenedor de la API corriendo, porque revisa la llave con `docker exec`. La verificación TXT de dominios ya registrados sigue
 funcionando para los que estén en `DOMINIOS_EN_VIVO`.
 
 Para pruebas locales sin datos reales: monta el volumen mediante `docker compose`, pon `CARTA_ALTA_ENABLED=true` y
@@ -307,6 +308,60 @@ El servicio `programador` vuelve a escanear cada dominio autorizado según el pl
 4. (VM) `docker compose --dry-run up -d --build` (sin recrear `cirdan-pg16`) y `docker compose up -d --build`. `docker compose ps programador` dice `running` y `docker compose logs programador` dice 'escaneo programado' con cada escaneo que pidió, sin errores.
 5. Para apagarlo: quitar `COMPOSE_PROFILES` del `.env` y `docker compose --profile programador stop programador`. Tiene 60 s para cerrar: los escaneos que dejó corriendo quedan en 'failed' y su turno queda a una hora, no al siguiente intervalo del plan, así que salen en cuanto se vuelva a encender.
 
+## Inteligencia de amenazas (RC-127)
+
+El servicio `inteligencia` carga el catálogo completo CISA KEV y el archivo diario EPSS de FIRST en `cves`. Descarga el archivo público completo: no envía a FIRST ni a CISA los CVE que encontró en los clientes. Corre al arrancar y cada 24 horas; si falla, conserva la última carga y reintenta en una hora. Un candado de PostgreSQL evita que dos instancias actualicen a la vez. No cambia la severidad ni recalcula el score.
+
+El servicio usa `cirdan_intel`, un rol separado que solo puede leer `cves` y actualizar las columnas de inteligencia. No puede leer hallazgos ni modificar CVSS. La API sigue usando `cirdan_app`, que no puede actualizar esas columnas.
+
+1. Aplicar las migraciones pendientes hasta la 038, antes de encender el servicio. Para la 038:
+   ```bash
+   docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/migraciones/038_inteligencia_amenazas.sql
+   ```
+2. Elegir una contraseña independiente, guardarla en `CIRDAN_INTEL_PASSWORD` del `.env` y establecer la misma para el rol, sin escribirla en el comando:
+   ```bash
+   docker compose exec db psql -U postgres -d cirdan
+   ```
+   Dentro de `psql`, ejecutar `\password cirdan_intel`, introducirla dos veces y salir con `\q`.
+3. Agregar `inteligencia` a `COMPOSE_PROFILES`, conservando los perfiles existentes; por ejemplo, `COMPOSE_PROFILES=programador,inteligencia`. Reconstruir y levantar con los archivos de Compose habituales del despliegue.
+4. Verificar `docker compose ps inteligencia` y `docker compose logs inteligencia`: debe aparecer `inteligencia actualizada` con los conteos de CVE, KEV y EPSS. Comprobar `SELECT count(*), max(intel_updated_at) FROM cves` como postgres. Vigilar el registro y la antigüedad de esa fecha: un contenedor en ejecución no demuestra que la última descarga haya funcionado.
+
+La carga rechaza un catálogo KEV incompleto y un archivo EPSS inválido, con fecha futura o con más de tres días. Hasta una carga correcta, los CVE nuevos tienen KEV desconocido; si después falla una descarga, los valores anteriores pueden estar desactualizados. No rellena CVSS de NVD: esos datos los aportan los recolectores que ya lo consultan.
+
+Para apagarlo, quitar `inteligencia` de `COMPOSE_PROFILES` y ejecutar `docker compose --profile inteligencia stop inteligencia`. Volver a encenderlo hace una carga inmediata.
+
+## Retención de 12 meses (RC-257)
+
+El servicio `retencion` borra cada día, empresa por empresa, lo que pasa de 12 meses: entregas y alertas, scores con sus aportes, hallazgos resueltos (con su brecha), activos sin verse ni hallazgos, reportes y escaneos que ya nadie referencia. No borra hallazgos abiertos, en riesgo aceptado ni falsos positivos, ni la bitácora, las cartas o las verificaciones del TXT (#140). Usa el rol `cirdan_retention`, sin superusuario ni BYPASSRLS, y cada corrida deja en la bitácora de cada empresa un evento `retention.purged` con cuántas filas borró por tabla.
+
+1. Aplicar la migración 039 (después de la 038):
+   ```bash
+   docker exec -i cirdan-pg16 psql -U postgres -d cirdan -v ON_ERROR_STOP=1 < db/migraciones/039_rol_retencion.sql
+   ```
+2. Elegir una contraseña, guardarla en `CIRDAN_RETENTION_PASSWORD` del `.env` y ponerla al rol sin escribirla en el comando: `docker compose exec db psql -U postgres -d cirdan`, luego `\password cirdan_retention` y `\q`. En una base nueva la pone `db/init/cargar_cirdan.sh`.
+3. Agregar `retencion` a `COMPOSE_PROFILES`, conservando los demás (por ejemplo `COMPOSE_PROFILES=programador,inteligencia,retencion`), y levantar con los archivos de Compose habituales.
+4. Verificar `docker compose logs retencion` (debe decir `retención aplicada`) y, como postgres, `SELECT organization_id, occurred_at, details FROM audit_log WHERE action = 'retention.purged' ORDER BY occurred_at DESC LIMIT 5`.
+
+Para una corrida a mano: `docker compose run --rm retencion python -m cirdan.retencion --una-vez`. Para apagarlo, quitar `retencion` de `COMPOSE_PROFILES` y `docker compose --profile retencion stop retencion`.
+
+## Fin del servicio y cancelación de cuentas (RC-258)
+
+Después de la migración 040. Los dos comandos corren en el contenedor de la API con un motivo, que queda en la bitácora de la empresa.
+
+**Terminar el servicio de una empresa** (al vencer o revocarse su última carta, al cerrar el curso o cuando lo pide por escrito; hay [30] días para hacerlo). Marca la empresa `cancelled`, pausa sus dominios, desactiva sus cuentas, revoca sus llaves, borra sus hallazgos, activos, scores, alertas y reportes, cierra sus sesiones y manda la confirmación a quien firmó sus cartas. Conserva las cartas, el TXT y la bitácora. Usa el rol de retención, así que se le pasa su contraseña sin escribirla en el historial:
+
+```bash
+docker compose exec -e CIRDAN_RETENTION_PASSWORD="$(sed -n 's/^CIRDAN_RETENTION_PASSWORD=//p' .env)" api   python -m cirdan.fin_servicio terminar <id de la empresa> --motivo "Cierre del curso"
+```
+
+Dice cuántas filas borró y si la confirmación salió (con `CORREO_API_KEY`). Si no salió, se manda a mano a quien firmó.
+
+**Cancelar una cuenta del portal** (cuando la persona lo pide): borra la huella de la contraseña, la semilla TOTP y sus passkeys, desactiva la cuenta, revoca sus llaves y cierra sus sesiones. El nombre y el correo se anonimizan a los 12 meses con el servicio `retencion`:
+
+```bash
+docker compose exec api python -m cirdan.fin_servicio cancelar-usuario <id del usuario> --organizacion <id de la empresa> --motivo "La persona pidió cancelar su cuenta"
+```
+
 ## Respaldo diario (RC-233, RC-28 y RC-339)
 
 Una vez al día, a las 09:00 UTC (03:00 en Monterrey), `lowtide-respaldo.timer` corre `db/respaldo/respaldar.sh`:
@@ -383,6 +438,25 @@ AGE_IDENTIDAD=<ruta del archivo de la llave privada> db/respaldo/restaurar_compl
 `AGE_IDENTIDAD` es la ruta del archivo de la llave, nunca la llave misma; con `AGE_IDENTIDAD=-` la lee de stdin para no dejarla en un archivo. El script comprueba que la base y el volumen nuevos no existan, nunca sobrescribe datos y solo devuelve la URL versionada de Key Vault, no la llave. Al terminar, pon en el `.env` las tres variables que imprime (`PGDATABASE`, `CARTA_VOLUME_NAME` y `CARTA_KEY_VAULT_SECRET_URL`), detén y recrea la API. Cuando esa verificación pasó, pon `CARTA_ALTA_ENABLED=true` en el `.env` para habilitar el alta. Si la verificación falla, no apuntes la API a esos destinos. El respaldo crea una base aparte para poder comparar primero con `db/respaldo/conteos.sql`; `db/respaldo/comparar.sh` también compara filas, RLS, FORCE, políticas y permisos. La restauración del plan B se hace en esa misma base nueva, no con `pg_restore --clean` sobre la base que ya está en uso.
 
 `pruebas/test_respaldo.py` cubre el cifrado, la restauración de base, la retención y la subida simulada. `pruebas/test_respaldo_cartas.py` cubre el contenido seguro del paquete y, en el CI, la restauración de DB, volumen y llave y la autenticación AES-GCM de la carta. En una PC, las pruebas con Docker solo corren si se indican `RESPALDO_CONTENEDOR` y `RESPALDO_CARTAS_CONTENEDOR` de una pila aislada; nunca usan por omisión los contenedores de desarrollo.
+
+## Alertas a Microsoft Teams (RC-114)
+
+Un hallazgo crítico nuevo o un score que pasa el umbral llega como tarjeta al canal de Teams del equipo en menos de 60 s (`deliveries.latency_ms`). No hay servicio aparte: la API y el programador despachan al cerrar cada fuente y el score, y reintentan a los 10 s, 1 min, 5 min y 30 min. La URL se cifra con `SOURCE_KEYS_ENCRYPTION_KEY`, que la VM ya tiene (RC-54).
+
+1. **Comprobar primero que una cuenta @tec.mx puede crear el flujo.** En Teams, en el canal: `...` > Workflows > "Publicar en un canal cuando se recibe una solicitud de webhook" (en inglés, "Post to a channel when a webhook request is received"). Si la cuenta no puede, usar la de otro integrante o un equipo propio de Teams.
+2. Copiar la URL que da el flujo (empieza con `https://` y termina con `sig=...`). Es un secreto: quien la tenga publica en el canal. No va en el repo, en un ticket ni en un chat.
+3. Como Admin de la empresa, `PUT /api/v1/integrations/teams` con `{"url": "<la URL>"}` y luego `POST /api/v1/integrations/teams/test`: la tarjeta de prueba debe llegar al canal.
+4. Si una entrega quedó a medias porque el proceso se reinició, `docker compose exec api python -m cirdan.alertas <id de la empresa>` la reintenta.
+
+**Guion para el ensayo final (#54, S16):** con el canal conectado, escanear olmardo.com. El token falso del repo de GitHub (fila 8 de `docs/hallazgos_esperados.md`) es crítico: si el escaneo lo abre o lo reabre, la tarjeta llega al canal. Mostrar `latency_ms` con `SELECT status, attempt, latency_ms FROM deliveries ORDER BY created_at DESC LIMIT 3` como postgres. Si el hallazgo ya estaba abierto, se reabre marcándolo como resuelto en Hallazgos (RC-133) antes de escanear.
+
+## Alertas al SIEM por CEF (RC-124)
+
+Las mismas alertas de Teams salen como eventos CEF por syslog sobre TLS a un SIEM de la empresa (Wazuh, QRadar, ArcSight o Sentinel con su recolector de syslog). No hay servicio aparte: el mismo despacho de alertas manda los eventos y reintenta igual. No se necesita ninguna variable nueva en la VM.
+
+1. En el SIEM, un receptor de syslog sobre TLS (puerto 6514) con un certificado para su nombre. Wazuh no recibe syslog con TLS directo: delante va rsyslog con `imtcp` y TLS (`StreamDriver.Name="gtls"`, `StreamDriver.Mode="1"`), que reenvía al syslog de Wazuh.
+2. Como Admin de una empresa con plan Business o Enterprise, `PUT /api/v1/integrations/siem` con `{"host": "<nombre del SIEM>", "port": 6514}` y, si el certificado es de una CA propia, `"ca_pem": "<PEM de la CA>"`. Luego `POST /api/v1/integrations/siem/test`: el evento de prueba debe aparecer en el SIEM.
+3. `SIEM_CEF_REDES_PRIVADAS=true` solo va en el compose de pruebas, para un SIEM de laboratorio en la misma red. En la VM nunca: deja que la API se conecte a IP privadas.
 
 ## Plan B
 

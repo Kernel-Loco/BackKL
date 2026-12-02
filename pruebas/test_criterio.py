@@ -106,7 +106,9 @@ class SubcategoriasYKri(unittest.TestCase):
                    4: '977cc23dc8c4496c1d6e93f5265a8c66d4e5c60879e70a7efd57a177ae55d7d1',   # 4: RC-239
                    5: 'f88721b474d494569497549077c1a9fa11c4f4c0e0ea25407a1c2b6d2db95b19',   # 5: RC-247
                    6: '2b418995f327b691e8966f92f35ee6217677adf8954f4e0ae9ed27cd1c83703b',   # 6: RC-262
-                   7: 'e73d091dc7769634ef5b82f758d5170b32a7b16084511df787cb95c118b675c4'}   # 7: RC-218
+                   7: 'e73d091dc7769634ef5b82f758d5170b32a7b16084511df787cb95c118b675c4',   # 7: RC-218
+                   8: '8a70614c33d45409f3717f557f1c5fc543a638647da0da47c9df89a14d78ade2',   # 8: RC-223
+                   9: '704e29b8c826e46bbd5ad544ac9406fb6a5202f53044769234b830a491bdcd85'}   # 9: RC-221
         mapa = json.dumps([sub.SUBCATEGORIAS, sub.KRIS, sub.EMITEN], ensure_ascii=False, sort_keys=True)
         huella = hashlib.sha256(mapa.encode('utf-8')).hexdigest()
         self.assertIn(sub.VERSION, huellas, 'VERSION %d no tiene huella en esta prueba: %s' % (sub.VERSION, huella))
