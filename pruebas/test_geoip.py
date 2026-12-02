@@ -338,9 +338,9 @@ class Empaque(unittest.TestCase):
                 self.assertFalse(ignorado(ruta), ruta)
 
     def test_19_la_imagen_copia_las_bases_antes_del_codigo_y_trae_maxminddb(self):
-        lineas = [l.strip() for l in (RAIZ / 'Dockerfile').read_text(encoding='utf-8').splitlines()]
+        lineas = [ln.strip() for ln in (RAIZ / 'Dockerfile').read_text(encoding='utf-8').splitlines()]
         self.assertLess(lineas.index('COPY datos/geo/ datos/geo/'), lineas.index('COPY cirdan/ cirdan/'))
-        excluidos = [l.strip().strip('/') for l in (RAIZ / '.dockerignore').read_text(encoding='utf-8').splitlines()]
+        excluidos = [ln.strip().strip('/') for ln in (RAIZ / '.dockerignore').read_text(encoding='utf-8').splitlines()]
         self.assertFalse({'datos', 'datos/geo', 'datos/*'} & set(excluidos))   # qué entra de datos/geo: test_23
         self.assertIn('maxminddb==3.3.0', (RAIZ / 'requirements.txt').read_text(encoding='utf-8').splitlines())
         aviso = (RAIZ / 'NOTICE').read_text(encoding='utf-8')
