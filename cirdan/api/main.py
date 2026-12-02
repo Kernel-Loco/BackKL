@@ -418,9 +418,12 @@ def known_domain(session, fqdn):
 
 
 @app.get('/health', tags=['sistema'], summary='Estado de la API y de la base')
+@app.get('/api/v1/health', tags=['sistema'], summary='Estado de la API y de la base, por el portal')
 def health():
     # Público y sin sesión: solo dice que la API y la base responden. Sin la versión de PostgreSQL ni el rol (RC-291).
-    # Si la base no contesta, la excepción da el 500 de siempre.
+    # Si la base no contesta, la excepción da el 500 de siempre. /health es el de Docker (HEALTHCHECK y latido de la
+    # VM). /api/v1/health es el mismo, pero el portal lo reenvía (next.config.ts de FrontKL), así que el monitor
+    # externo de RC-260 lo revisa en https://lowtidesec.com/api/v1/health sin abrir la API a internet.
     with transaction() as conn:
         conn.execute('SELECT 1')
     return {'status': 'ok'}
