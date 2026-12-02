@@ -16,7 +16,8 @@ para que la temporal entre aunque la cuenta estuviera bloqueada.
 
 La temporal sale una sola vez en la terminal y no va al log ni a la base. No obliga a cambiarla al entrar (decisión 2b
 del 16 nov, comentario 10471): se le pide por escrito a la persona que la cambie en su perfil. El TOTP no se toca: el
-siguiente inicio de sesión lo pide. No restablece una cuenta cancelada (RC-258) ni una de demo apagada.
+siguiente inicio de sesión lo pide. No restablece una cuenta cancelada (RC-258), desactivada o de demo apagada, ni una
+de una empresa que no esté en trial o active, como la recuperación por correo.
 """
 import argparse
 import logging
@@ -46,7 +47,8 @@ def _uuid(valor, que):
 
 
 def _motivo(motivo):
-    limpio = ' '.join(''.join(c for c in (motivo or '') if c.isprintable()).split())
+    # Un salto de línea o un tabulador cuenta como espacio: no pega las palabras.
+    limpio = ' '.join(''.join(c if c.isprintable() else ' ' for c in (motivo or '')).split())
     if not 3 <= len(limpio) <= 300:
         raise Error('El motivo debe tener entre 3 y 300 caracteres.')
     return limpio
@@ -63,16 +65,22 @@ def temporal():
 def restablecer(org, user_id, motivo):
     """Guarda una contraseña temporal para `user_id` de la empresa `org` y cierra sus sesiones.
 
-    Devuelve {'temporal', 'email', 'passkeys'}. Lanza Error si la cuenta no existe, está cancelada o es de demo apagada,
-    y deja que salga la excepción de Valkey si no se pudieron cerrar las sesiones (sin guardar nada)."""
+    Devuelve {'temporal', 'email', 'passkeys', 'totp'}. Lanza Error si la cuenta no existe, está cancelada, desactivada,
+    es de demo apagada o su empresa no está en trial ni active (como la recuperación por correo), y deja que salga la
+    excepción de Valkey si no se pudieron cerrar las sesiones (sin guardar nada)."""
     from cirdan.auth import sessions
     from cirdan.auth.demo import HASH_DE_RELLENO
     org, user_id, motivo = _uuid(org, 'La empresa'), _uuid(user_id, 'El usuario'), _motivo(motivo)
     clave = temporal()
+    # La huella antes de bloquear la fila: en un proceso nuevo, la llave puede venir de Key Vault (hasta 90 s), y el
+    # argon2id también tarda. Con la fila bloqueada esperarían el /login y la recuperación por correo de esa cuenta.
+    huella = passwords.hash_password(clave, user_id)
     with transaction(org) as conn:
         # FOR NO KEY UPDATE, el mismo candado que /login, /password y la recuperación por correo: un cambio a la vez.
-        fila = conn.execute('SELECT email::text, password_hash, cancelled_at FROM users WHERE id = %s '
-                            'FOR NO KEY UPDATE', (user_id,)).fetchone()
+        fila = conn.execute('SELECT u.email::text, u.password_hash, u.cancelled_at, u.is_active, o.status::text, '
+                            '       u.mfa_enabled_at IS NOT NULL AS totp '
+                            '  FROM users u JOIN organizations o ON o.id = u.organization_id '
+                            ' WHERE u.id = %s FOR NO KEY UPDATE OF u', (user_id,)).fetchone()
         if fila is None:
             raise Error('No hay un usuario con ese id en esa empresa.')
         if fila['cancelled_at'] is not None:
@@ -80,8 +88,12 @@ def restablecer(org, user_id, motivo):
                         % fila['cancelled_at'])
         if fila['password_hash'] == HASH_DE_RELLENO:
             raise Error('Es una cuenta de demo apagada (sin contraseña): no se restablece.')
-        conn.execute('UPDATE users SET password_hash = %s, updated_at = now() WHERE id = %s',
-                     (passwords.hash_password(clave, user_id), user_id))
+        if not fila['is_active']:
+            raise Error('La cuenta está desactivada y no se restablece. Si debe volver, la reactiva el Admin de su '
+                        'empresa y después se restablece.')
+        if fila['status'] not in ('trial', 'active'):
+            raise Error('La empresa está en estado %s y no se restablece ninguna de sus cuentas.' % fila['status'])
+        conn.execute('UPDATE users SET password_hash = %s, updated_at = now() WHERE id = %s', (huella, user_id))
         # Las passkeys antes de cualquier audit(), como en routes.py, para no esperar una fila de passkey con el
         # candado de la bitácora.
         borradas = conn.execute('DELETE FROM webauthn_credentials WHERE user_id = %s RETURNING id::text',
@@ -99,7 +111,7 @@ def restablecer(org, user_id, motivo):
             borrar()
         except Exception:   # vencen solos en 15 min; la contraseña ya cambió
             log.warning('no se pudieron borrar los fallos de %s del usuario %s', que, user_id)
-    return {'temporal': clave, 'email': fila['email'], 'passkeys': len(borradas)}
+    return {'temporal': clave, 'email': fila['email'], 'passkeys': len(borradas), 'totp': fila['totp']}
 
 
 def main(argv=None, salida=None):
@@ -108,7 +120,9 @@ def main(argv=None, salida=None):
                                      description='Da una contraseña temporal a una cuenta que olvidó la suya (RC-317).')
     parser.add_argument('empresa', help='id de la empresa (organizations.id)')
     parser.add_argument('usuario', help='id de la cuenta (users.id)')
-    parser.add_argument('--motivo', required=True, help='por qué, por ejemplo quién lo pidió y por qué medio')
+    parser.add_argument('--motivo', required=True,
+                        help='canal y folio de la solicitud y cómo se verificó la identidad, sin nombres, teléfonos ni '
+                             'correos (queda en la bitácora, que no se borra)')
     args = parser.parse_args(argv)
     try:
         resultado = restablecer(args.empresa, args.usuario, args.motivo)
@@ -118,6 +132,9 @@ def main(argv=None, salida=None):
     salida('Contraseña restablecida. Sesiones cerradas y %d passkeys borradas.' % resultado['passkeys'])
     salida('Contraseña temporal (se muestra una sola vez): %s' % resultado['temporal'])
     salida('Pídele por escrito a la persona que la cambie en su perfil al entrar. El TOTP no cambió.')
+    if not resultado['totp']:
+        salida('Ojo: la cuenta no tiene TOTP, así que la temporal sola abre la sesión. Pásala solo a la persona cuya '
+               'identidad verificaste y pídele que active su app autenticadora en su perfil.')
     return 0
 
 

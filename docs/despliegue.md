@@ -235,14 +235,16 @@ El primero solo revisa y dice si la cuenta se puede restablecer. El segundo, con
 
 #### Restablecer una contraseña olvidada (RC-317)
 
-La recuperación por correo del portal (RC-335) no llega a una cuenta cuyo dominio no recibe correo, como las de olmardo.com, que no tiene MX. La persona se lo pide al contacto del equipo, y quien administra la VM, con el correo de la cuenta, saca sus ids y le da una contraseña temporal:
+La recuperación por correo del portal (RC-335) no llega a una cuenta cuyo dominio no recibe correo, como las de olmardo.com, que no tiene MX. La persona se lo pide al contacto del equipo. Antes de correr el comando, quien administra la VM verifica que quien lo pide es la dueña de la cuenta por un canal que ya conocía, no por el que llegó la solicitud: le devuelve la llamada o el mensaje al contacto que la empresa dio en su carta, o lo confirma con el Admin de su empresa. Si no se puede verificar, no se restablece. Con el correo de la cuenta saca sus ids y le da una contraseña temporal:
 
 ```bash
 docker exec cirdan-pg16 psql -U postgres -d cirdan -Atc "SELECT organization_id, id FROM users WHERE email = '<correo>'"
-docker compose exec -T api python -m cirdan.auth.restablecer_contrasena <organization_id> <id> --motivo "quién lo pidió y por qué medio"
+docker compose exec -T api python -m cirdan.auth.restablecer_contrasena <organization_id> <id> --motivo "canal, folio y cómo se verificó"
 ```
 
-El comando guarda la huella argon2id cifrada de una contraseña temporal al azar de 20 caracteres, borra las passkeys de la cuenta, cierra todas sus sesiones abiertas y borra sus fallos de login. Deja `auth.password_reset` en la bitácora con el motivo y sin la contraseña. La temporal sale una sola vez en la terminal: se le pasa a la persona por un medio aparte y se le pide por escrito que la cambie en su perfil al entrar (no se le obliga, decisión del 16 nov en RC-317). El TOTP no cambia. No restablece una cuenta cancelada ni una de demo apagada. Si Valkey no responde, no cambia nada.
+El motivo queda en la bitácora, que no se borra y que el Admin de la empresa ve: lleva el canal, el folio y cómo se verificó la identidad, sin nombres, teléfonos ni correos. Si la cuenta no tiene TOTP, la salida lo avisa: la temporal sola abre la sesión, así que se le pasa solo a la persona verificada y se le pide que active su app autenticadora.
+
+El comando guarda la huella argon2id cifrada de una contraseña temporal al azar de 20 caracteres, borra las passkeys de la cuenta, cierra todas sus sesiones abiertas y borra sus fallos de login. Deja `auth.password_reset` en la bitácora con el motivo y sin la contraseña. La temporal sale una sola vez en la terminal: se le pasa a la persona por un medio aparte y se le pide por escrito que la cambie en su perfil al entrar (no se le obliga, decisión del 16 nov en RC-317). El TOTP no cambia. No restablece una cuenta cancelada, desactivada o de demo apagada, ni una de una empresa suspendida o cancelada (como la recuperación por correo). Si Valkey no responde, no cambia nada.
 
 ## Llave de las huellas de contraseña (RC-330)
 
