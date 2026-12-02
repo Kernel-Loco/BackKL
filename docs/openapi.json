@@ -5087,6 +5087,35 @@
         }
       }
     },
+    "/api/v1/health": {
+      "get": {
+        "tags": [
+          "sistema"
+        ],
+        "summary": "Estado de la API y de la base, por el portal",
+        "operationId": "health_api_v1_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "4XX": {
+            "description": "Error: {\"detail\": \"texto en español\"}. Los códigos de cada ruta están en docs/contrato_api_v1.md",
+            "content": {
+              "application/json": {
+                "example": {
+                  "detail": "Dominio no encontrado para esta organización"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/health": {
       "get": {
         "tags": [
