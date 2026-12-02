@@ -342,7 +342,7 @@ class Empaque(unittest.TestCase):
         self.assertLess(lineas.index('COPY datos/geo/ datos/geo/'), lineas.index('COPY cirdan/ cirdan/'))
         excluidos = [l.strip().strip('/') for l in (RAIZ / '.dockerignore').read_text(encoding='utf-8').splitlines()]
         self.assertFalse({'datos', 'datos/geo', 'datos/*'} & set(excluidos))   # qué entra de datos/geo: test_23
-        self.assertIn('maxminddb==3.2.0', (RAIZ / 'requirements.txt').read_text(encoding='utf-8').splitlines())
+        self.assertIn('maxminddb==3.3.0', (RAIZ / 'requirements.txt').read_text(encoding='utf-8').splitlines())
         aviso = (RAIZ / 'NOTICE').read_text(encoding='utf-8')
         self.assertIn('IP Geolocation by DB-IP', aviso)
         self.assertIn('IP to ASN Lite e IP to Country Lite', aviso)
