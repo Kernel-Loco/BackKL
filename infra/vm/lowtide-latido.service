@@ -1,0 +1,15 @@
+[Unit]
+Description=Latido de LowTide a healthchecks.io: disco al 80 % y /health de la API (BackKL infra/vm, RC-260)
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+
+[Service]
+Type=oneshot
+# La ruta del clon en la VM (docs/despliegue.md). El script lee /etc/lowtide/latido.env.
+ExecStart=/bin/bash /opt/lowtide/BackKL/infra/vm/lowtide-latido.sh
+UMask=0077
+TimeoutStartSec=2min
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
