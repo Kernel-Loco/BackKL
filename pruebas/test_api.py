@@ -34,8 +34,10 @@ class ApiCirdan(unittest.TestCase):
 
     def test_1b_health_solo_dice_ok(self):
         # RC-291: /health no pide sesión, así que no da la versión de PostgreSQL ni el rol de la base.
-        code, body = sesion.Client().get('/health')
-        self.assertEqual((code, body), (200, {'status': 'ok'}))
+        for ruta in ('/health', '/api/v1/health'):  # RC-260: la segunda es la que el monitor externo ve por el portal
+            with self.subTest(ruta=ruta):
+                code, body = sesion.Client().get(ruta)
+                self.assertEqual((code, body), (200, {'status': 'ok'}))
 
     def test_1c_health_falla_si_la_base_no_contesta(self):
         # Con la base caída health() no responde ok: la excepción de la conexión llega al 500 de FastAPI.
@@ -90,7 +92,8 @@ class ApiCirdan(unittest.TestCase):
     def test_8_toda_respuesta_trae_la_proteccion_contra_marcos_y_nosniff(self):
         # RC-283 y RC-89: también errores y el 403 que da el middleware de origen antes de llegar a una ruta. /docs no
         # existe con el API_DOCS por omisión (RC-303).
-        casos = (('GET', '/health', None, 200), ('GET', '/domains', None, 401), ('GET', '/no-existe', None, 404),
+        casos = (('GET', '/health', None, 200), ('GET', '/api/v1/health', None, 200),
+                 ('GET', '/domains', None, 401), ('GET', '/no-existe', None, 404),
                  ('GET', '/docs', None, 404), ('POST', '/api/v1/auth/logout', 'https://otro.example', 403))
         for metodo, ruta, origen, esperado in casos:
             req = urllib.request.Request(sesion.BASE + ruta, method=metodo,
