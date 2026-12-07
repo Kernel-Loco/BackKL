@@ -378,7 +378,7 @@ El contenedor tiene una política de inmutabilidad de 7 días: nadie, ni con el 
 
 La identidad de la VM tiene en el contenedor un rol propio (`db/respaldo/rol_respaldo.json`) que solo crea blobs nuevos y los lee (`blobs/add/action` y `blobs/read`), sin borrar. La API también llega a IMDS (la llave del MFA), así que una API comprometida podría pedir ese mismo token: con el rol propio no puede borrar respaldos ni, por la inmutabilidad, cambiar los de los últimos 7 días, y con el sufijo al azar no bloquea la subida del día. El rol no lleva `blobs/write`, así que la VM tampoco puede sobrescribir un blob ni cambiarle el nivel de acceso. Además, con la retención por tiempo Azure nunca deja sobrescribir un blob, ni después de los 7 días: solo se puede borrar, y eso lo hace la regla del ciclo de vida. Lo que lea está cifrado con age.
 
-Lo que no cubre: la cuenta de almacenamiento está en la misma suscripción que la VM. Si la suscripción se suspende (por ejemplo, al acabarse el crédito), se pierden las dos. Si el respaldo falla, `systemctl --failed` y `journalctl -u lowtide-respaldo` lo dicen, y sin la alerta de Azure Monitor nadie recibe aviso.
+Lo que no cubre: la cuenta de almacenamiento está en la misma suscripción que la VM. Si la suscripción se suspende (por ejemplo, al acabarse el crédito), se pierden las dos. Si el respaldo falla, `systemctl --failed` y `journalctl -u lowtide-respaldo` lo dicen, y el único aviso es la alerta `respaldo-sin-subida` de Azure Monitor (abajo), que manda correo si en 24 horas no hubo ninguna subida con éxito. El latido de la VM (RC-260) no revisa el respaldo, para no avisar dos veces de lo mismo.
 
 ### Armarlo (una vez)
 
@@ -457,6 +457,46 @@ Las mismas alertas de Teams salen como eventos CEF por syslog sobre TLS a un SIE
 1. En el SIEM, un receptor de syslog sobre TLS (puerto 6514) con un certificado para su nombre. Wazuh no recibe syslog con TLS directo: delante va rsyslog con `imtcp` y TLS (`StreamDriver.Name="gtls"`, `StreamDriver.Mode="1"`), que reenvía al syslog de Wazuh.
 2. Como Admin de una empresa con plan Business o Enterprise, `PUT /api/v1/integrations/siem` con `{"host": "<nombre del SIEM>", "port": 6514}` y, si el certificado es de una CA propia, `"ca_pem": "<PEM de la CA>"`. Luego `POST /api/v1/integrations/siem/test`: el evento de prueba debe aparecer en el SIEM.
 3. `SIEM_CEF_REDES_PRIVADAS=true` solo va en el compose de pruebas, para un SIEM de laboratorio en la misma red. En la VM nunca: deja que la API se conecte a IP privadas.
+
+## Operación de la VM (RC-260)
+
+Lo que avisa cuando algo se cae y lo que mantiene la VM al día. Cubre las filas 7.8, 7.13, 8.16, 8.17 y 8.20 de la política (`docs/politica_seguridad_privacidad.md`). Las pruebas de recuperación están en `docs/continuidad.md` y las actualizaciones hechas a mano en `docs/mantenimiento.md`.
+
+| Qué se vigila | Con qué | Aviso |
+|---|---|---|
+| La portada (`https://lowtidesec.com/login`) y la API por el portal (`https://lowtidesec.com/api/v1/health`, que da 200 solo si la API llega a la base) | UptimeRobot, plan gratis, cada 5 min desde fuera de Azure | Correo |
+| Disco de `/` al 80 % o más, y `/health` de la API desde dentro de la VM | `lowtide-latido.timer` cada 5 min, que hace ping a los checks `lowtide-disco` y `lowtide-api` de healthchecks.io (plan gratis) | Correo con el `/fail` y también si deja de llegar el ping (VM apagada o timer parado) |
+| Disco de `/` al 80 % (promedio de 5 min) | Azure Monitor: agente AzureMonitorLinuxAgent, regla `dcr-lowtide-disco` a `law-lowtide` y alerta de logs `alr-disco-80` al grupo `ag-operacion` | Correo de la cuenta de Azure |
+| Respaldo diario sin subir en 24 h | Azure Monitor: `respaldo-sin-subida` al grupo `ag-respaldo` (sección 'Respaldo diario') | Correo |
+| Crédito de Azure al 50 % y al 80 % | Presupuesto `alerta-credito-50-80` (RC-91) | Correo |
+
+Por qué esta mezcla (precios leídos el 2 dic de 2026): la métrica de plataforma de Azure no trae el % usado del disco del sistema, por eso el agente y la alerta de logs (unos 1.50 USD al mes del crédito; los 10 MB al mes del contador caben en los 5 GB gratis de Log Analytics). Revisar la URL pública desde Azure (prueba Standard) cuesta unos 4.32 USD al mes por URL y vive en la misma suscripción que la VM, así que se queda sin aviso justo cuando la suscripción falla: el monitor externo va fuera de Azure. Opciones comparadas:
+
+| Servicio | Plan gratis | Primer plan de pago | Por qué sí o no |
+|---|---|---|---|
+| UptimeRobot | 50 monitores cada 5 min, correo, uso comercial permitido | Solo, 9 USD al mes (cada minuto) | Elegido para la portada y la API |
+| healthchecks.io | 20 checks de latido con `/fail` | Supporter, 5 USD al mes | Elegido para el latido de la VM |
+| Better Stack | 10 monitores, solo proyectos personales | 25 USD al mes por 50 más | El plan gratis no permite uso comercial |
+| Cronitor | 5 monitores | 2 USD por monitor y 5 USD por usuario | Respaldo si UptimeRobot falla |
+| Cloudflare Health Checks | No viene en el plan Free | Pro | Requiere cambiar de plan la zona |
+| Azure Monitor (prueba de URL) | No | 0.0005 USD por ejecución | Cae con la suscripción |
+
+### Ponerla en marcha (una vez, después de desplegar el commit que trae `infra/vm/`)
+
+1. En la VM, como root desde `/opt/lowtide/BackKL`: `sudo bash infra/vm/operacion_vm.sh`. Prende NTP si estaba apagado, deja `unattended-upgrades` con la lista de paquetes y las actualizaciones de seguridad diarias (sin reinicio automático y sin tocar Docker), instala `lowtide-latido.service` y `lowtide-latido.timer`, borra el latido viejo de `/usr/local/sbin` si estaba, e imprime la evidencia: hora, parches, timer, puertos en escucha, `sshd -T` y la rotación y la línea más vieja del log de cada contenedor. Con `--revisar` solo revisa. No toca la base, Valkey, la API ni el `.env`. Se pega la salida como evidencia en la tarjeta.
+2. Desde una PC con `az login`, en la raíz de BackKL: `bash infra/vm/azure_monitor.sh`. Crea lo que falte (Log Analytics, la regla de recolección, el agente en la VM, la asociación, el grupo de acciones y la alerta) y revisa que lleguen datos y las reglas de entrada del NSG `nsg-lowtide`. `CORREO_ALERTAS=<correo>` cambia el destino; sin él usa el de la cuenta de `az`. Con `--revisar` solo revisa.
+3. En healthchecks.io, un proyecto con dos checks, `lowtide-disco` y `lowtide-api`, con periodo de 5 min y gracia de 10 min, con el correo de la cuenta como integración. Luego, en PowerShell desde la raíz de BackKL: `powershell -ExecutionPolicy Bypass -File infra\vm\poner_latido_urls_vm.ps1` y pegar las dos Ping URL. El script escribe `/etc/lowtide/latido.env` (600, de root) por `az vm run-command` y nunca imprime las URL. El latido no lee ese archivo si no es de root o si el grupo u otros pueden escribirlo.
+4. En UptimeRobot, dos monitores HTTP(s) cada 5 min: `https://lowtidesec.com/login` y `https://lowtidesec.com/api/v1/health`, con aviso por correo.
+5. Probar el aviso fuera del horario de una demo: `docker compose -f docker-compose.despliegue.yml stop api` durante 10 min y volver a levantarla. Deben llegar el correo de UptimeRobot (API) y el de healthchecks.io (`lowtide-api`). Se anota en la tabla de la prueba 3 de `docs/continuidad.md`.
+
+Las cuentas de UptimeRobot y healthchecks.io son del equipo, con 2FA, como las demás de la sección 'Cuentas de los servicios' de las decisiones del equipo. Las Ping URL son secretas: quien las tenga puede mandar un latido falso. No van al repo, a un ticket ni a un chat.
+
+### Hora, parches y red
+
+- **Hora (8.17).** La VM toma la hora por NTP (`timedatectl` con `NTP service: active` y `System clock synchronized: yes`). Las fechas de la base y de los logs salen de ahí.
+- **Parches (7.13).** `unattended-upgrades` aplica a diario las actualizaciones de seguridad de Ubuntu. Docker (que sale de su propio repositorio), lo que pide reinicio y las imágenes de la pila se actualizan a mano: cada vez se anota en `docs/mantenimiento.md` con fecha, quién, qué y si hubo reinicio. Las imágenes y dependencias de la pila las propone Dependabot (RC-41).
+- **Red (8.20).** El NSG `nsg-lowtide` (en la subred `snet-lowtide`) no tiene reglas de entrada propias: solo las de Azure por omisión, que niegan todo lo que viene de internet. SSH se abre con una regla temporal a la IP de quien despliega, con llave, y se quita al terminar. En la VM solo SSH (22) escucha fuera de las direcciones locales, la base, Valkey y la API no publican puertos y el tráfico web entra solo por el túnel de Cloudflare. `operacion_vm.sh` lo revisa y avisa si algo más escucha.
+- **Logs (7.8).** Cada contenedor guarda su salida en el log json-file de Docker con rotación de 3 archivos de 10 MB (`docker-compose.despliegue.yml`, ancla `x-registro`). Lo que guarda y cuántos días alcanza, en la sección 5.6 de la política.
 
 ## Plan B
 
