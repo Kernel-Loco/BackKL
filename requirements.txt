@@ -18,7 +18,7 @@ altcha==2.5.0
 # pyOpenSSL 26.4.0 pide cryptography>=49,<51: los dos van fuera del grupo pip de Dependabot y se suben juntos a mano.
 cryptography==50.0.2
 webauthn==3.0.1
-pyOpenSSL==26.4.0
+pyOpenSSL==26.5.1
 cbor2==6.3.0
 pyasn1==0.6.5
 pyasn1-modules==0.4.2
