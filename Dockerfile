@@ -45,7 +45,7 @@ RUN python -c "import os, pathlib, zipfile; z = zipfile.ZipFile('/tmp/subfinder.
 # - Mismo código y misma config embebida, así que cirdan/recolectores/gitleaks_cirdan.toml no cambia.
 # - Dependabot vigila el FROM de golang, no la versión de gitleaks. Esa se sube a mano en los tres v8.21.2 de abajo,
 #   en NOTICE y en el pre-commit, y se vuelve a generar gitleaks_cirdan.toml (ver gitleaks_reglas.py).
-FROM golang:1.27.4-trixie AS gitleaks
+FROM golang:1.27.5-trixie AS gitleaks
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-trimpath
 RUN go install -ldflags "-s -w -X github.com/zricethezav/gitleaks/v8/cmd.Version=8.21.2" \
         github.com/zricethezav/gitleaks/v8@v8.21.2 \
