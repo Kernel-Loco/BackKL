@@ -26,7 +26,7 @@ redis==8.2.0
 dnspython==2.9.2
 maxminddb==3.3.0
 pandas==3.1.1
-scikit-learn==1.9.1
+scikit-learn==1.10.0
 shap==0.54.1
 joblib==1.6.0
 # pandas pide numpy, y scikit-learn y shap piden numpy y scipy, sin tope. Los arreglos de numpy
